@@ -81,21 +81,20 @@ def test_focus_status_is_distinct_and_clears_when_streaming_starts(panel) -> Non
     assert panel.status_label.toolTip() == ""
 
 
-def test_provider_modes_are_explicit_and_unconfigured_mode_blocks_send(panel, qtbot) -> None:
+def test_unconfigured_panel_accepts_reminder_commands_and_offers_setup(panel, qtbot) -> None:
     sent: list[str] = []
     opened: list[bool] = []
     panel.send_requested.connect(sent.append)
     panel.configure_requested.connect(lambda: opened.append(True))
 
     panel.set_provider_mode("unconfigured")
-    panel.input.setPlainText("不得发送")
+    panel.input.setPlainText("明天下午三点提醒我交报告")
     qtbot.keyClick(panel.input, Qt.Key.Key_Return)
 
     assert panel.provider_mode == "unconfigured"
     assert "尚未配置" in panel.provider_banner.text()
-    assert not panel.input.isEnabled()
-    assert not panel.action_button.isEnabled()
-    assert sent == []
+    assert panel.input.isEnabled()
+    assert sent == ["明天下午三点提醒我交报告"]
     qtbot.mouseClick(panel.configure_button, Qt.MouseButton.LeftButton)
     assert opened == [True]
 

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from PySide6.QtCore import QDate, QDateTime, QTime, Qt, Signal
+from PySide6.QtCore import QDate, QDateTime, QSignalBlocker, Qt, QTime, QTimeZone, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDateTimeEdit,
+    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -27,8 +28,10 @@ from amadeus_desktop.storage_models import (
     TemporalCommitment,
     TemporalCommitmentKind,
     TemporalCommitmentStatus,
+    TemporalCommitmentVersion,
 )
 from amadeus_desktop.temporal_commitments import TemporalDraftSpec
+from amadeus_desktop.temporal_parser import resolve_system_wall_time
 
 _STATUS_LABELS = {
     TemporalCommitmentStatus.DRAFT: "待确认",
@@ -54,12 +57,14 @@ class RemindersPage(QWidget):
     delete_requested = Signal(str)
     source_requested = Signal(str, str)
     export_requested = Signal()
+    version_history_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rows: dict[str, TemporalCommitment] = {}
         self._selected_id: str | None = None
         self._writable = False
+        self._displayed_due_wall: datetime | None = None
 
         title = QLabel("提醒")
         title.setStyleSheet("font-size: 18px; font-weight: 650;")
@@ -92,9 +97,7 @@ class RemindersPage(QWidget):
         toolbar.addWidget(self.export_button)
 
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(
-            ("类型", "状态", "内容", "时间", "来源", "更新时间")
-        )
+        self.table.setHorizontalHeaderLabels(("类型", "状态", "内容", "时间", "来源", "更新时间"))
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -109,9 +112,11 @@ class RemindersPage(QWidget):
         self.content.setPlaceholderText("最多 500 字")
         self.content.setMaximumHeight(110)
         self.due = QDateTimeEdit()
+        # Edit wall-clock components independently of Qt's DST normalization.
+        # The selected local time zone is applied when the user saves.
+        self.due.setTimeZone(QTimeZone.utc())
         self.due.setCalendarPopup(True)
-        self.due.setDisplayFormat("yyyy-MM-dd HH:mm")
-        self.due.setDateTime(QDateTime.currentDateTime().addSecs(3600))
+        self.due.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
         self.show_content = QCheckBox("允许单项系统通知显示正文")
         self.original_time = QLabel("—")
         self.original_time.setWordWrap(True)
@@ -123,7 +128,11 @@ class RemindersPage(QWidget):
         form.addRow("内容", self.content)
         form.addRow("本地时间", self.due)
         form.addRow("隐私", self.show_content)
-        form.addRow("原确认时间", self.original_time)
+        self.history_button = QPushButton("版本历史…")
+        version_row = QHBoxLayout()
+        version_row.addWidget(self.original_time, 1)
+        version_row.addWidget(self.history_button)
+        form.addRow("原确认时间", version_row)
         form.addRow("来源", self.source)
 
         self.save_button = QPushButton("确认并安排")
@@ -177,6 +186,7 @@ class RemindersPage(QWidget):
         self.complete_button.clicked.connect(self._complete)
         self.snooze_button.clicked.connect(self._snooze)
         self.cancel_button.clicked.connect(self._cancel)
+        self.history_button.clicked.connect(self._request_versions)
         self.source_button.clicked.connect(self._open_source)
         self.delete_button.clicked.connect(self._delete)
         self._sync_controls()
@@ -195,40 +205,44 @@ class RemindersPage(QWidget):
             self.set_status("提醒数据格式无效。", error=True)
             return
         previous = self._selected_id
+        old = self._rows.get(previous or "")
         self._rows = {item.commitment_id: item for item in value.commitments}
-        self.table.setRowCount(0)
-        for commitment in value.commitments:
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            version = commitment.current_version
-            due = (
-                "待编辑"
-                if version.due_at_utc is None
-                else version.due_at_utc.astimezone().strftime("%Y-%m-%d %H:%M")
-            )
-            source = "手动创建"
-            if commitment.source_kind.value == "chat":
-                source = "原聊天已删除" if commitment.source_deleted else "聊天命令"
-            values = (
-                _KIND_LABELS[version.kind],
-                _STATUS_LABELS[commitment.status],
-                version.content,
-                due,
-                source,
-                commitment.updated_at.astimezone().strftime("%Y-%m-%d %H:%M"),
-            )
-            for column, text in enumerate(values):
-                item = QTableWidgetItem(text)
-                item.setData(Qt.ItemDataRole.UserRole, commitment.commitment_id)
-                self.table.setItem(row, column, item)
-            if commitment.commitment_id == previous:
-                self.table.selectRow(row)
-        self.table.resizeColumnsToContents()
-        if self.table.currentRow() < 0 and self.table.rowCount():
-            self.table.selectRow(0)
+        with QSignalBlocker(self.table):
+            self.table.setRowCount(0)
+            for commitment in value.commitments:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                version = commitment.current_version
+                due = (
+                    "待编辑"
+                    if version.due_at_utc is None
+                    else version.due_at_utc.astimezone().strftime("%Y-%m-%d %H:%M")
+                )
+                source = "手动创建"
+                if commitment.source_kind.value == "chat":
+                    source = "原聊天已删除" if commitment.source_deleted else "聊天命令"
+                values = (
+                    _KIND_LABELS[version.kind],
+                    _STATUS_LABELS[commitment.status],
+                    version.content,
+                    due,
+                    source,
+                    commitment.updated_at.astimezone().strftime("%Y-%m-%d %H:%M"),
+                )
+                for column, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    item.setData(Qt.ItemDataRole.UserRole, commitment.commitment_id)
+                    self.table.setItem(row, column, item)
+                if commitment.commitment_id == previous:
+                    self.table.selectRow(row)
+            self.table.resizeColumnsToContents()
+            if self.table.currentRow() < 0 and self.table.rowCount():
+                self.table.selectRow(0)
         if not self.table.rowCount():
             self._selected_id = None
             self._clear_detail()
+        else:
+            self._selection_changed(previous=old)
         self.set_status(
             f"共 {len(value.commitments)} 项；其中 {value.outstanding_count} 项已到期待处理。"
         )
@@ -243,14 +257,19 @@ class RemindersPage(QWidget):
         return False
 
     def show_outstanding(self) -> None:
-        index = self.filter.findData("outstanding")
-        if index >= 0:
-            self.filter.setCurrentIndex(index)
+        self._show_filter("outstanding")
 
     def show_all(self) -> None:
-        index = self.filter.findData("")
-        if index >= 0:
+        self._show_filter("")
+
+    def _show_filter(self, status: str) -> None:
+        had_query = bool(self.search.text())
+        self.search.clear()
+        index = self.filter.findData(status)
+        if self.filter.currentIndex() != index:
             self.filter.setCurrentIndex(index)
+        elif had_query:
+            self._request_refresh()
 
     def set_status(self, text: str, *, error: bool = False) -> None:
         self.status.setText(str(text))
@@ -259,7 +278,7 @@ class RemindersPage(QWidget):
     def _request_refresh(self, *_args: object) -> None:
         self.refresh_requested.emit(self.search.text(), str(self.filter.currentData() or ""))
 
-    def _selection_changed(self) -> None:
+    def _selection_changed(self, *, previous: TemporalCommitment | None = None) -> None:
         row = self.table.currentRow()
         item = None if row < 0 else self.table.item(row, 0)
         identifier = None if item is None else item.data(Qt.ItemDataRole.UserRole)
@@ -270,19 +289,28 @@ class RemindersPage(QWidget):
             return
         self._selected_id = commitment.commitment_id
         version = commitment.current_version
-        self.kind.setCurrentIndex(max(0, self.kind.findData(version.kind.value)))
-        self.content.setPlainText(version.content)
-        if version.due_at_utc is not None:
-            local = version.due_at_utc.astimezone()
-            self.due.setDateTime(
-                QDateTime(
-                    QDate(local.year, local.month, local.day),
-                    QTime(local.hour, local.minute),
-                )
+        # Scheduler refreshes may change another row (or only this row's
+        # status). Do not erase an in-progress edit of this same version.
+        if previous is None or previous.current_version != version:
+            self.kind.setCurrentIndex(max(0, self.kind.findData(version.kind.value)))
+            self.content.setPlainText(version.content)
+            instant = version.due_at_utc
+            local = (instant or datetime.now(UTC)).astimezone()
+            wall = QDateTime(
+                QDate(local.year, local.month, local.day),
+                QTime(local.hour, local.minute, local.second),
+                QTimeZone.utc(),
             )
-        else:
-            self.due.setDateTime(QDateTime.currentDateTime().addSecs(3600))
-        self.show_content.setChecked(version.show_content)
+            if instant is None:
+                self._displayed_due_wall = None
+                self.due.setMinimumDateTime(wall)
+                self.due.setSpecialValueText("请选择时间")
+            else:
+                self._displayed_due_wall = local.replace(tzinfo=None, microsecond=0)
+                self.due.setSpecialValueText("")
+                self.due.clearMinimumDateTime()
+            self.due.setDateTime(wall)
+            self.show_content.setChecked(version.show_content)
         self.original_time.setText(
             "尚未确定"
             if version.original_local_time is None
@@ -297,23 +325,41 @@ class RemindersPage(QWidget):
             self.source.setText("聊天命令，可跳转到原消息")
         self._sync_controls()
 
-    def _current_spec(self) -> TemporalDraftSpec:
+    def _current_spec(self) -> TemporalDraftSpec | None:
         qvalue = self.due.dateTime()
-        local_due = datetime(
+        wall = datetime(
             qvalue.date().year(),
             qvalue.date().month(),
             qvalue.date().day(),
             qvalue.time().hour(),
             qvalue.time().minute(),
-        ).astimezone()
-        offset = local_due.utcoffset()
+            qvalue.time().second(),
+        )
+        version = self._rows[self._selected_id].current_version
+        due = version.due_at_utc
+        if due is not None and self._displayed_due_wall == wall:
+            # Preserve the exact instant and original zone across edits in a
+            # different zone, including an unmodified time in a repeated hour.
+            original, name, offset = (
+                version.original_local_time,
+                version.timezone_name,
+                version.utc_offset_minutes,
+            )
+        else:
+            local = resolve_system_wall_time(wall)
+            if local is None:
+                return None
+            due = local.astimezone(UTC)
+            original = local.isoformat(timespec="seconds")
+            name = getattr(local.tzinfo, "key", None) or local.tzname() or "local"
+            offset = round(local.utcoffset().total_seconds() / 60)
         return TemporalDraftSpec(
             TemporalCommitmentKind(str(self.kind.currentData())),
             self.content.toPlainText().strip(),
-            local_due.astimezone(UTC),
-            local_due.isoformat(timespec="minutes"),
-            local_due.tzname() or "local",
-            None if offset is None else round(offset.total_seconds() / 60),
+            due,
+            original,
+            name,
+            offset,
             self.show_content.isChecked(),
         )
 
@@ -326,11 +372,17 @@ class RemindersPage(QWidget):
         if len(self.content.toPlainText().strip()) > 500:
             self.set_status("提醒内容不能超过 500 字。", error=True)
             return
-        due = self._current_spec().due_at_utc
-        if due is None or due <= datetime.now(UTC):
+        if self.due.specialValueText() and self.due.dateTime() == self.due.minimumDateTime():
+            self.set_status("请为待确认的提醒选择具体时间。", error=True)
+            return
+        spec = self._current_spec()
+        if spec is None:
+            self.set_status("该本地时间不存在或有两个对应时刻，请重新选择。", error=True)
+            return
+        if spec.due_at_utc is None or spec.due_at_utc <= datetime.now(UTC):
             self.set_status("请选择未来时间。", error=True)
             return
-        self.save_requested.emit(self._selected_id, self._current_spec())
+        self.save_requested.emit(self._selected_id, spec)
 
     def _complete(self) -> None:
         if self._selected_id is not None:
@@ -347,6 +399,36 @@ class RemindersPage(QWidget):
     def _delete(self) -> None:
         if self._selected_id is not None:
             self.delete_requested.emit(self._selected_id)
+
+    def _request_versions(self) -> None:
+        if self._selected_id is not None:
+            self.version_history_requested.emit(self._selected_id)
+
+    def show_version_history(
+        self, commitment_id: str, versions: tuple[TemporalCommitmentVersion, ...]
+    ) -> None:
+        if self._selected_id != commitment_id:
+            return
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("提醒版本历史")
+        history = QTextEdit(dialog)
+        history.setReadOnly(True)
+        entries = []
+        for version in versions:
+            privacy = "通知可显示正文" if version.show_content else "通知隐藏正文"
+            timestamp = version.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            due = version.original_local_time or "未指定"
+            zone = version.timezone_name or ""
+            entries.append(
+                f"版本 {version.version_number} · {timestamp} · {_KIND_LABELS[version.kind]}\n"
+                f"约定时间 {due} {zone} · {privacy}\n{version.content}"
+            )
+        history.setPlainText("\n\n".join(entries))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(history)
+        dialog.resize(480, 320)
+        dialog.open()
 
     def _open_source(self) -> None:
         commitment = self._rows.get(self._selected_id or "")
@@ -408,6 +490,7 @@ class RemindersPage(QWidget):
                 }
             )
         )
+        self.history_button.setEnabled(present)
         self.delete_button.setEnabled(self._writable and present)
         self.source_button.setEnabled(
             bool(

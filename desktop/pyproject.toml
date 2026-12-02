@@ -20,6 +20,7 @@ dependencies = [
     "Pillow>=11,<13",
     "pypdf>=5,<7",
     "pywin32==312",
+    "tzdata==2026.6",
 ]
 
 [project.optional-dependencies]

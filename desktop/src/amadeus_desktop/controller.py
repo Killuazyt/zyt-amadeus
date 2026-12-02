@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QImage, QScreen
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QSystemTrayIcon
 
@@ -247,7 +247,7 @@ class ApplicationController:
         self._chat_reposition_scheduled = False
         self._pending_companion_cue_selection: str | None = None
         self._pending_temporal_selection: str | None = None
-        self._pending_temporal_followup_id: str | None = None
+        self._reminder_bubble_click: Callable[[], object] | None = None
         self._pending_temporal_history_action: tuple[str, str | None] | None = None
         self._turn_started_at: dict[str, float] = {}
         self._active_focus_decision = FocusModeDecision()
@@ -264,6 +264,7 @@ class ApplicationController:
         self._data_initialized = False
         self._data_writable = False
         self._pending_initial_message: _SendAction | None = None
+        self._temporal_chat_write_pending = False
         self._conversation_switch_pending = False
         self._pending_conversation_change_kind: str | None = None
         self._pending_conversation_change_target: str | None = None
@@ -395,6 +396,7 @@ class ApplicationController:
         self.chat_panel = ChatPanel(always_on_top=always_on_top)
         self.greeting_bubble = GreetingBubble(always_on_top=always_on_top)
         self.reminder_bubble = GreetingBubble(always_on_top=always_on_top)
+        self.reminder_bubble.label.setTextFormat(Qt.TextFormat.PlainText)
         self.chat_panel.set_storage_availability(False)
         explicit_provider = chat_provider is not None
         if chat_provider is not None:
@@ -748,7 +750,8 @@ class ApplicationController:
             clock=self._clock,
             pet_visible=self.pet_window.isVisible,
             conversation_active=lambda: (
-                self._provider_switch_pending
+                self.reminder_bubble.isVisible()
+                or self._provider_switch_pending
                 or self._pending_foreground_action is not None
                 or self.conversation.state is not ConversationState.IDLE
                 or self.conversation.is_active
@@ -832,14 +835,15 @@ class ApplicationController:
             self.data_service,
             presence_probe=self._presence_probe,
             notify=self._submit_reminder_notification,
+            show_notice_bubble=self._show_reminder_notice_bubble,
             show_followup=self._show_temporal_followup_bubble,
             followup_safe=self._temporal_followup_safe,
             clock=self._clock,
             parent=application,
         )
         self.reminder_scheduler.status_changed.connect(self._on_reminder_scheduler_status)
-        self.reminder_bubble.clicked.connect(self._open_current_temporal_followup)
-        self.reminder_bubble.dismissed.connect(self._clear_temporal_followup_bubble)
+        self.reminder_bubble.clicked.connect(self._open_reminder_bubble)
+        self.reminder_bubble.dismissed.connect(self._clear_reminder_bubble)
         self.application.applicationStateChanged.connect(
             lambda _state: self.reminder_scheduler.wake()
         )
@@ -966,18 +970,19 @@ class ApplicationController:
         self.history_page.export_requested.connect(self._request_chat_export)
         self.memory_page.export_requested.connect(self._request_memory_export)
         self.reminders_page.export_requested.connect(self._request_reminder_export)
+        self.reminders_page.version_history_requested.connect(
+            self.data_service.load_reminder_versions
+        )
+        self.data_service.reminder_versions_loaded.connect(self.reminders_page.show_version_history)
+        self.data_service.manual_reminder_created.connect(self.show_reminders_settings)
         self.reminders_page.refresh_requested.connect(self.data_service.refresh_reminders)
         self.reminders_page.create_requested.connect(self._create_manual_temporal_draft)
         self.reminders_page.save_requested.connect(self._save_temporal_commitment)
         self.reminders_page.complete_requested.connect(
             self.data_service.complete_temporal_commitment
         )
-        self.reminders_page.cancel_requested.connect(
-            self.data_service.cancel_temporal_commitment
-        )
-        self.reminders_page.snooze_requested.connect(
-            self.data_service.snooze_temporal_commitment
-        )
+        self.reminders_page.cancel_requested.connect(self.data_service.cancel_temporal_commitment)
+        self.reminders_page.snooze_requested.connect(self.data_service.snooze_temporal_commitment)
         self.reminders_page.delete_requested.connect(self._delete_temporal_commitment)
         self.reminders_page.source_requested.connect(self.data_service.load_source_context)
         self.memory_page.backup_requested.connect(self._request_backup)
@@ -1592,9 +1597,7 @@ class ApplicationController:
         request_id = self.data_runtime.submit(
             lambda stores: export_reminders_json(
                 destination,
-                SQLiteExportRepository(
-                    stores.database.connection
-                ).load_reminder_bundle,
+                SQLiteExportRepository(stores.database.connection).load_reminder_bundle,
             ),
             priority=DataPriority.INTERACTIVE,
             on_success=lambda path: self.reminders_page.set_status(
@@ -1822,7 +1825,8 @@ class ApplicationController:
         if payload is not None:
             with suppress(DataManagementError):
                 discard_staged_restore(payload)
-        self._resume_after_aborted_data_change()
+        if self._conversation_switch_pending:
+            self._resume_after_aborted_data_change()
         self._finish_data_operation()
         QMessageBox.warning(
             self.settings_window,
@@ -1891,7 +1895,7 @@ class ApplicationController:
         self.memory_maintenance_timer.stop()
         self.reminder_scheduler.stop()
         self.reminder_bubble.dismiss()
-        self._pending_temporal_followup_id = None
+        self._reminder_bubble_click = None
         proactive_clean = self.proactive_interactions.stop(wait_ms=2_000)
         deep_clean = self.deep_memory_jobs.pause(wait_ms=2_000)
         memory_clean = self.memory_jobs.pause(wait_ms=2_000)
@@ -2111,9 +2115,12 @@ class ApplicationController:
             return
         self._pending_temporal_selection = commitment_id
         if commitment_id is not None:
+            self.reminders_page.search.clear()
             self.reminders_page.show_all()
         self.settings_window.show_and_activate("reminders")
-        self.data_service.refresh_reminders()
+        self.data_service.refresh_reminders(
+            self.reminders_page.search.text(), str(self.reminders_page.filter.currentData() or "")
+        )
 
     def _create_manual_temporal_draft(self) -> None:
         local_due = self._clock().astimezone() + timedelta(hours=1)
@@ -2149,8 +2156,7 @@ class ApplicationController:
         answer = QMessageBox.question(
             self.settings_window,
             "永久删除提醒？",
-            "这会永久清除该任务及所有历史版本中的正文，并执行安全删除处理。"
-            "此操作无法撤销。",
+            "这会永久清除该任务及所有历史版本中的正文，并执行安全删除处理。此操作无法撤销。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -2168,9 +2174,7 @@ class ApplicationController:
 
     def _on_temporal_commitment_changed(self, value: object) -> None:
         if isinstance(value, TemporalCommitment):
-            self._pending_temporal_selection = value.commitment_id
             self.reminders_page.set_status("提醒状态已更新。")
-        self.reminder_scheduler.wake()
 
     def _on_temporal_outstanding_count_changed(self, count: int) -> None:
         if self.tray is not None:
@@ -2182,7 +2186,9 @@ class ApplicationController:
         body: str,
         payload: object,
     ) -> bool:
-        if self.tray is None:
+        if self.tray is None or not (
+            QSystemTrayIcon.isSystemTrayAvailable() and QSystemTrayIcon.supportsMessages()
+        ):
             return False
         return (
             self.tray.notify_reminder(title, body, payload)
@@ -2204,6 +2210,11 @@ class ApplicationController:
         proactive = self.settings.get("proactive", {})
         if (
             not isinstance(proactive, dict)
+            or self._exiting
+            or self._data_change_state != "idle"
+            or not self._data_writable
+            or self.greeting_bubble.isVisible()
+            or self.reminder_bubble.isVisible()
             or proactive.get("mode") == "off"
             or self._proactive_is_paused_today()
             or not self.pet_window.isVisible()
@@ -2230,29 +2241,41 @@ class ApplicationController:
         return not presence.session_locked and not presence.fullscreen
 
     def _show_temporal_followup_bubble(self, commitment: TemporalCommitment) -> bool:
-        if self.reminder_bubble.isVisible() or not self._temporal_followup_safe():
+        commitment_id = commitment.commitment_id
+        version_id = commitment.current_version.version_id
+        return self._show_reminder_bubble(
+            frozen_followup_message(commitment.current_version.content),
+            lambda: self.data_service.open_temporal_followup(commitment_id, version_id),
+        )
+
+    def _show_reminder_notice_bubble(self, body: str, payload: object) -> bool:
+        return self._show_reminder_bubble(
+            body, lambda: self._on_reminder_notification_clicked(payload)
+        )
+
+    def _show_reminder_bubble(self, body: str, on_click: Callable[[], object]) -> bool:
+        if not self._temporal_followup_safe():
             return False
-        self._pending_temporal_followup_id = commitment.commitment_id
         try:
             self.reminder_bubble.show_message(
-                frozen_followup_message(commitment.current_version.content),
+                body,
                 self.pet_window.geometry(),
                 [screen.availableGeometry() for screen in self.application.screens()],
                 timeout_ms=30_000,
             )
         except (RuntimeError, ValueError):
-            self._pending_temporal_followup_id = None
             return False
+        self._reminder_bubble_click = on_click
         return True
 
-    def _open_current_temporal_followup(self) -> None:
-        commitment_id = self._pending_temporal_followup_id
-        self._pending_temporal_followup_id = None
-        if commitment_id is not None:
-            self.data_service.open_temporal_followup(commitment_id)
+    def _open_reminder_bubble(self) -> None:
+        callback = self._reminder_bubble_click
+        self._reminder_bubble_click = None
+        if callback is not None:
+            callback()
 
-    def _clear_temporal_followup_bubble(self) -> None:
-        self._pending_temporal_followup_id = None
+    def _clear_reminder_bubble(self) -> None:
+        self._reminder_bubble_click = None
 
     def _on_reminder_scheduler_status(self, category: str) -> None:
         if category in {"storage_unavailable", "notification_unavailable"}:
@@ -2286,18 +2309,15 @@ class ApplicationController:
         self.data_service.companion_cue_changed.connect(self._on_companion_cue_changed)
         self.data_service.companion_cue_opened.connect(lambda _cue_id: self.show_chat())
         self.data_service.reminders_loaded.connect(self._on_reminders_loaded)
-        self.data_service.temporal_commitment_changed.connect(
-            self._on_temporal_commitment_changed
-        )
+        self.data_service.temporal_chat_draft_created.connect(self._on_temporal_draft_created)
+        self.data_service.temporal_commitment_changed.connect(self._on_temporal_commitment_changed)
         self.data_service.temporal_outstanding_count_changed.connect(
             self._on_temporal_outstanding_count_changed
         )
         self.data_service.temporal_active_count_loaded.connect(
             self._on_temporal_active_count_loaded
         )
-        self.data_service.temporal_followup_opened.connect(
-            lambda _commitment_id: self.show_chat()
-        )
+        self.data_service.temporal_followup_opened.connect(lambda _commitment_id: self.show_chat())
         self.data_service.index_rebuild_requested.connect(self._request_incremental_index_refresh)
         self.vector_index.status_changed.connect(self.memory_page.set_retrieval_status)
         self.vector_index.status_changed.connect(self._queue_vector_index_status)
@@ -2397,11 +2417,14 @@ class ApplicationController:
         self._pending_initial_message = None
         if pending is not None and self._data_writable:
             self._queue_send_action(pending)
+        elif pending is not None:
+            self.chat_panel.set_foreground_preparing(False)
 
     def _on_data_startup_failed(self, category: str) -> None:
         self._data_initialized = True
         self._data_writable = False
         self._pending_initial_message = None
+        self.chat_panel.set_foreground_preparing(False)
         self.chat_panel.set_storage_availability(False, read_only=True)
         self.reminders_page.set_writable(False)
         self.reminder_scheduler.stop()
@@ -2612,6 +2635,7 @@ class ApplicationController:
     def _can_change_conversation(self) -> bool:
         if (
             self._data_change_state != "idle"
+            or self._temporal_chat_write_pending
             or self._conversation_switch_pending
             or self._provider_switch_pending
             or self._pending_foreground_action is not None
@@ -2621,6 +2645,8 @@ class ApplicationController:
             if self._data_change_state != "idle":
                 history_message = "本地数据操作进行中，请稍候。"
                 chat_message = "本地数据操作进行中，请稍候。"
+            elif self._temporal_chat_write_pending:
+                history_message = chat_message = "正在保存本地提醒，请稍候。"
             elif self._conversation_switch_pending:
                 history_message = "会话正在更新，请稍候。"
                 chat_message = "会话正在更新，请稍候。"
@@ -2904,6 +2930,7 @@ class ApplicationController:
             self.data_service.refresh_history()
         temporal_operations = {
             "create_temporal_draft",
+            "create_temporal_chat_draft",
             "confirm_temporal_commitment",
             "revise_temporal_commitment",
             "cancel_temporal_commitment",
@@ -2917,7 +2944,10 @@ class ApplicationController:
         }
         if operation in temporal_operations:
             self.reminders_page.set_status(message, error=True)
-            if operation in {"create_temporal_draft", "open_temporal_followup"}:
+            if operation == "create_temporal_chat_draft":
+                self._temporal_chat_write_pending = False
+                self.chat_panel.set_foreground_preparing(False)
+            if operation in {"create_temporal_chat_draft", "open_temporal_followup"}:
                 self.chat_panel.set_status(message, kind="error")
         elif operation.startswith("memory") or operation in {
             "edit_memory",
@@ -4154,7 +4184,7 @@ class ApplicationController:
     def show_chat(self) -> None:
         self.proactive_interactions.dismiss_current()
         self.reminder_bubble.dismiss()
-        self._pending_temporal_followup_id = None
+        self._reminder_bubble_click = None
         self.show_pet()
         self._reposition_chat_panel(force=True)
         self.chat_panel.show_and_focus()
@@ -4177,7 +4207,7 @@ class ApplicationController:
         if self.pet_window.isVisible():
             self.proactive_interactions.dismiss_current()
             self.reminder_bubble.dismiss()
-            self._pending_temporal_followup_id = None
+            self._reminder_bubble_click = None
             self.hide_chat()
             self.pet_window.hide()
         else:
@@ -4187,7 +4217,7 @@ class ApplicationController:
         if not visible and hasattr(self, "proactive_interactions"):
             self.proactive_interactions.dismiss_current()
             self.reminder_bubble.dismiss()
-            self._pending_temporal_followup_id = None
+            self._reminder_bubble_click = None
 
     def _import_attachment_paths(self, paths_object: object, source_object: object) -> None:
         if self._data_change_state != "idle":
@@ -4564,6 +4594,9 @@ class ApplicationController:
         return self._queue_send_action(action)
 
     def _queue_send_action(self, action: _SendAction) -> bool:
+        if self._temporal_chat_write_pending:
+            self.chat_panel.set_status("正在保存本地提醒，请稍候。")
+            return False
         if self._data_change_state != "idle":
             self.chat_panel.set_status("本地数据操作进行中，消息未发送。", kind="error")
             return False
@@ -4573,10 +4606,15 @@ class ApplicationController:
                 self.hide_chat()
                 QTimer.singleShot(0, self.application, self.show_reminders_settings)
                 return True
-            parsed = parse_temporal_intent(action.text, now=self._clock())
+            # The default policy clock returns today's UTC offset. Future wall
+            # times need the system zone's rules for the selected date instead.
+            parsed = parse_temporal_intent(
+                action.text, now=None if self._clock is _local_now else self._clock()
+            )
             if parsed.matched:
                 if not self._data_initialized:
                     self._pending_initial_message = action
+                    self.chat_panel.set_foreground_preparing(True)
                     self.chat_panel.set_status("正在初始化本地提醒数据，稍后会自动创建草稿。")
                     return True
                 if not self._data_writable:
@@ -4590,7 +4628,10 @@ class ApplicationController:
                     return False
                 if parsed.kind is None:
                     return False
-                accepted = self.data_service.create_temporal_chat_draft(
+                self._temporal_chat_write_pending = True
+                self.chat_panel.set_foreground_preparing(True)
+                self.chat_panel.set_status("正在保存本地提醒草稿。")
+                return self.data_service.create_temporal_chat_draft(
                     action.text,
                     TemporalDraftSpec(
                         parsed.kind,
@@ -4602,15 +4643,6 @@ class ApplicationController:
                         False,
                     ),
                 )
-                if accepted:
-                    self.chat_panel.accept_local_submission()
-                    self.chat_panel.set_status(
-                        "已创建待确认提醒草稿；确认前不会触发。"
-                        if parsed.resolved
-                        else "时间信息不完整或有歧义，请在确认卡中编辑。",
-                        kind="success" if parsed.resolved else "neutral",
-                    )
-                return accepted
         if self._provider_switch_pending:
             self.chat_panel.set_status("对话模型切换中，请稍候。", kind="error")
             return False
@@ -4653,6 +4685,17 @@ class ApplicationController:
                 self.chat_panel.set_status("正在固定本轮最新画面…")
             return accepted
         return self._begin_foreground_action("send", action)
+
+    def _on_temporal_draft_created(self, commitment: TemporalCommitment) -> None:
+        self._temporal_chat_write_pending = False
+        if commitment.source_conversation_id == self.data_service.current_conversation_id:
+            self.chat_panel.accept_local_submission()
+            resolved = commitment.current_version.due_at_utc is not None
+            self.chat_panel.set_status(
+                "已保存提醒草稿，确认前不会触发。" if resolved else "请在提醒卡中补全时间后确认。",
+                kind="success" if resolved else "neutral",
+            )
+        self.chat_panel.set_foreground_preparing(False)
 
     def _retry_chat_turn(self, turn_id: str) -> None:
         if self._provider_switch_pending:

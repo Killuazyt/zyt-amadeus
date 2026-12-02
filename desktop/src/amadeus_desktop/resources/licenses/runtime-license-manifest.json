@@ -42,6 +42,7 @@
     {"name": "tokenizers", "version": "0.23.1", "license": "Apache-2.0", "source": "https://github.com/huggingface/tokenizers"},
     {"name": "tqdm", "version": "4.70.0", "license": "MPL-2.0 AND MIT", "source": "https://github.com/tqdm/tqdm/tree/v4.70.0"},
     {"name": "typing-extensions", "version": "4.16.0", "license": "PSF-2.0", "source": "https://github.com/python/typing_extensions/tree/4.16.0"},
+    {"name": "tzdata", "version": "2026.6", "license": "Apache-2.0", "source": "https://github.com/python/tzdata"},
     {"name": "urllib3", "version": "2.7.0", "license": "MIT", "source": "https://github.com/urllib3/urllib3/tree/2.7.0"},
     {"name": "win32-setctime", "version": "1.2.0", "license": "MIT", "source": "https://github.com/Delgan/win32-setctime/tree/1.2.0"}
   ],

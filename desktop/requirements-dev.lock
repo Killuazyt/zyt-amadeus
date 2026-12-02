@@ -155,6 +155,8 @@ typing-extensions==4.16.0
     #   anyio
     #   huggingface-hub
     #   pytest-qt
+tzdata==2026.6
+    # via amadeus-desktop (pyproject.toml)
 urllib3==2.7.0
     # via requests
 wheel==0.47.0

@@ -59,6 +59,7 @@ from amadeus_desktop.storage_models import (
     StoredAttachmentKind,
     StoredAttachmentSource,
 )
+from amadeus_desktop.temporal_commitments import TemporalCommitmentStore
 from amadeus_desktop.vector_store import VectorStore
 
 FIXED_TIME = datetime(2026, 8, 3, 4, 5, 6, tzinfo=UTC)
@@ -892,7 +893,7 @@ def test_old_v5_database_and_v8_settings_backup_restores_then_migrates_to_p7f(
             backup_dir=paths.directory(AppDirectory.BACKUPS),
         ).open()
         try:
-            assert migrated_database.schema_version == 8
+            assert migrated_database.schema_version == 9
             assert "memory_reflections" in {
                 row[0]
                 for row in migrated_database.connection.execute(
@@ -907,6 +908,109 @@ def test_old_v5_database_and_v8_settings_backup_restores_then_migrates_to_p7f(
             "enabled": True,
             "deep_memory_enabled": True,
         }
+    finally:
+        discard_staged_restore(payload)
+
+
+def test_v8_backup_preserves_reminder_links_and_allows_cancelling_unconfirmed_draft(
+    tmp_path: Path,
+) -> None:
+    legacy = tmp_path / "legacy-v8.sqlite3"
+    now = "2026-08-01T00:00:00Z"
+    with sqlite3.connect(legacy) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        for version in range(1, 9):
+            database_module._DEFAULT_MIGRATIONS[version](connection)
+        connection.execute("PRAGMA user_version = 8")
+        connection.execute("INSERT INTO profiles VALUES ('default', 'test', ?, ?)", (now, now))
+        connection.execute(
+            """
+            INSERT INTO conversations(id, profile_id, title, status, created_at, updated_at,
+                                      last_activity_at)
+            VALUES ('c', 'default', '', 'normal', ?, ?, ?)
+            """,
+            (now, now, now),
+        )
+        messages = (
+            ("normal", "ordinary", "user", "normal"),
+            ("u", "turn", "user", "remind me"),
+            ("a", "turn", "assistant", "card"),
+            ("old-u", "deleted", "user", "old reminder"),
+            ("old-a", "deleted", "assistant", "我先把时间和内容列出来；只有你确认后，我才会安排。"),
+        )
+        for identifier, turn, role, content in messages:
+            connection.execute(
+                """
+                INSERT INTO messages(id, conversation_id, turn_id, role, content, status,
+                                     participates_in_memory, created_at, updated_at)
+                VALUES (?, 'c', ?, ?, ?, 'completed', 0, ?, ?)
+                """,
+                (identifier, turn, role, content, now, now),
+            )
+        connection.execute(
+            """
+            INSERT INTO temporal_commitments(
+                id, profile_id, source_kind, source_message_id, source_conversation_id,
+                live_source_message_id, live_source_conversation_id, status,
+                current_version_id, created_at, updated_at
+            ) VALUES ('r', 'default', 'chat', 'u', 'c', 'u', 'c', 'draft', 'v', ?, ?)
+            """,
+            (now, now),
+        )
+        connection.execute(
+            """
+            INSERT INTO temporal_commitment_versions(
+                id, commitment_id, version_number, kind, content, origin, created_at
+            ) VALUES ('v', 'r', 1, 'reminder', 'pending', 'chat', ?)
+            """,
+            (now,),
+        )
+        connection.execute("UPDATE messages SET temporal_commitment_id = 'r' WHERE id = 'a'")
+        for sequence in (1, 3):
+            connection.execute(
+                "INSERT INTO conversation_summaries VALUES (?, 'c', 'summary', ?, 1, 7, ?)",
+                (f"s{sequence}", sequence, now),
+            )
+
+    archive = _manual_archive(tmp_path / "v8.amadeus-backup", legacy, _settings())
+    payload = stage_backup_for_restore(archive, tmp_path / "stage")
+    paths = AppPaths.for_current_user(tmp_path / "restored")
+    try:
+        apply_validated_restore(payload, paths)
+        with SQLiteDatabase(paths.database_file) as database:
+            assert not database.read_only
+            assert database.schema_version == 9
+            assert database.pragma_value("foreign_keys") == 1
+            assert database.last_backup_path is not None
+            with sqlite3.connect(database.last_backup_path) as backup:
+                assert backup.execute("PRAGMA user_version").fetchone() == (8,)
+                assert backup.execute("SELECT status FROM temporal_commitments").fetchone() == (
+                    "draft",
+                )
+            store = TemporalCommitmentStore(database)
+            cancelled = store.cancel("r")
+            assert cancelled.confirmed_at is None
+            assert cancelled.status.value == "cancelled"
+            assert cancelled.current_version.content == "pending"
+            assert cancelled.live_source_message_id == "u"
+            assert (
+                database.connection.execute(
+                    "SELECT temporal_commitment_id FROM messages WHERE id = 'a'"
+                ).fetchone()[0]
+                == "r"
+            )
+            assert [
+                r[0]
+                for r in database.connection.execute(
+                    "SELECT reminder_local_only FROM messages ORDER BY sequence"
+                )
+            ] == [0, 1, 1, 1, 1]
+            assert [
+                r[0]
+                for r in database.connection.execute(
+                    "SELECT covers_through_sequence FROM conversation_summaries"
+                )
+            ] == [1]
     finally:
         discard_staged_restore(payload)
 

@@ -151,9 +151,7 @@ class TrayController(QObject):
 
     def set_reminder_outstanding_count(self, count: int) -> None:
         normalized = max(0, int(count))
-        self.reminders_action.setText(
-            f"提醒（{normalized}）…" if normalized else "提醒…"
-        )
+        self.reminders_action.setText(f"提醒（{normalized}）…" if normalized else "提醒…")
 
     def notify_reminder(
         self,

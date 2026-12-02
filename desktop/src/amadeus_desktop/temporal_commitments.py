@@ -107,19 +107,22 @@ class TemporalCommitmentStore:
         )
         try:
             with self._database.transaction() as connection:
-                if connection.execute(
-                    "SELECT 1 FROM conversations WHERE id = ? AND profile_id = ?",
-                    (conversation_id, DEFAULT_PROFILE_ID),
-                ).fetchone() is None:
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM conversations WHERE id = ? AND profile_id = ?",
+                        (conversation_id, DEFAULT_PROFILE_ID),
+                    ).fetchone()
+                    is None
+                ):
                     raise StorageNotFoundError("conversation does not exist")
                 connection.execute(
                     """
                     INSERT INTO messages(
                         id, conversation_id, turn_id, role, origin, content, status, attempt,
                         participates_in_memory, created_at, updated_at, completed_at,
-                        input_modality
+                        input_modality, reminder_local_only
                     ) VALUES (?, ?, ?, 'user', 'conversation', ?, 'completed', 1,
-                              0, ?, ?, ?, 'text')
+                              0, ?, ?, ?, 'text', 1)
                     """,
                     (
                         user_message_id,
@@ -167,9 +170,9 @@ class TemporalCommitmentStore:
                     INSERT INTO messages(
                         id, conversation_id, turn_id, role, origin, content, status, attempt,
                         participates_in_memory, created_at, updated_at, completed_at,
-                        input_modality, temporal_commitment_id
+                        input_modality, temporal_commitment_id, reminder_local_only
                     ) VALUES (?, ?, ?, 'assistant', 'conversation', ?, 'completed', 1,
-                              0, ?, ?, ?, 'text', ?)
+                              0, ?, ?, ?, 'text', ?, 1)
                     """,
                     (
                         assistant_message_id,
@@ -268,7 +271,9 @@ class TemporalCommitmentStore:
             raise StorageValidationError("temporal list limit is invalid")
         filters = ["c.profile_id = ?"]
         params: list[object] = [DEFAULT_PROFILE_ID]
-        if status is not None and str(status):
+        if status == "outstanding":
+            filters.append("c.status IN ('due', 'surfaced')")
+        elif status is not None and str(status):
             status_value = TemporalCommitmentStatus(status).value
             filters.append("c.status = ?")
             params.append(status_value)
@@ -301,7 +306,7 @@ class TemporalCommitmentStore:
         rows = self._database.connection.execute(
             """
             SELECT * FROM temporal_commitment_audit_events
-            WHERE commitment_id = ? ORDER BY occurred_at, id
+            WHERE commitment_id = ? ORDER BY occurred_at, rowid
             """,
             (commitment_id,),
         ).fetchall()
@@ -365,7 +370,8 @@ class TemporalCommitmentStore:
                 """
                 UPDATE temporal_commitments
                 SET status = ?, current_version_id = ?, updated_at = ?,
-                    confirmed_at = CASE WHEN ? = 'scheduled' THEN COALESCE(confirmed_at, ?) ELSE NULL END,
+                    confirmed_at = CASE WHEN ? = 'scheduled'
+                        THEN COALESCE(confirmed_at, ?) ELSE NULL END,
                     due_detected_at = NULL, surfaced_at = NULL,
                     completed_at = NULL, cancelled_at = NULL
                 WHERE id = ? AND current_version_id = ? AND status = ?
@@ -425,14 +431,14 @@ class TemporalCommitmentStore:
             TemporalCommitmentStatus.SCHEDULED,
         }:
             raise StorageConflictError("temporal commitment cannot be snoozed")
-        local = (local_now or datetime.now().astimezone()).astimezone()
-        due_local = local + timedelta(minutes=int(minutes))
+        due = _aware_utc(local_now or self._clock()) + timedelta(minutes=int(minutes))
+        due_local = due.astimezone()
         offset = due_local.utcoffset()
         spec = TemporalDraftSpec(
             previous.current_version.kind,
             previous.current_version.content,
             due_local.astimezone(UTC),
-            due_local.isoformat(timespec="minutes"),
+            due_local.isoformat(timespec="seconds"),
             due_local.tzname() or "local",
             None if offset is None else round(offset.total_seconds() / 60),
             previous.current_version.show_content,
@@ -448,7 +454,7 @@ class TemporalCommitmentStore:
     def scan_due(self, *, now: datetime | None = None) -> TemporalDueSnapshot:
         current = _aware_utc(now or self._clock())
         encoded_now = encode_utc(current)
-        changed_ids: list[str] = []
+        changed_ids: set[str] = set()
         with self._database.transaction() as connection:
             rows = connection.execute(
                 """
@@ -473,7 +479,7 @@ class TemporalCommitmentStore:
                 )
                 if cursor.rowcount != 1:
                     continue
-                changed_ids.append(str(row["id"]))
+                changed_ids.add(str(row["id"]))
                 self._insert_audit(
                     connection,
                     str(row["id"]),
@@ -484,7 +490,14 @@ class TemporalCommitmentStore:
                     str(row["current_version_id"]),
                     encoded_now,
                 )
-        due = self.list(status=TemporalCommitmentStatus.DUE)
+        due = tuple(
+            temporal_commitment_from_row(row)
+            for row in self._database.connection.execute(
+                _JOINED_SELECT
+                + " WHERE c.profile_id = ? AND c.status = 'due' ORDER BY v.due_at_utc, c.id",
+                (DEFAULT_PROFILE_ID,),
+            )
+        )
         next_row = self._database.connection.execute(
             """
             SELECT MIN(v.due_at_utc) AS due_at
@@ -498,38 +511,31 @@ class TemporalCommitmentStore:
             due,
             decode_utc(None if next_row is None else next_row["due_at"]),
             self.outstanding_count(),
-            tuple(self.get(identifier) for identifier in changed_ids),
+            tuple(item for item in due if item.commitment_id in changed_ids),
         )
 
     def mark_surfaced(
         self,
-        commitment_ids: Sequence[str],
+        submitted_versions: Sequence[tuple[str, str]],
         *,
         reason_code: str,
         surfaced_at: datetime | None = None,
     ) -> tuple[TemporalCommitment, ...]:
-        identifiers = tuple(dict.fromkeys(_identifier(value, "commitment_id") for value in commitment_ids))
-        if not identifiers:
+        if not submitted_versions:
             return ()
         now = encode_utc(_aware_utc(surfaced_at or self._clock()))
         changed: list[str] = []
         with self._database.transaction() as connection:
-            for commitment_id in identifiers:
-                row = connection.execute(
-                    "SELECT status, current_version_id FROM temporal_commitments WHERE id = ?",
-                    (commitment_id,),
-                ).fetchone()
-                if row is None:
-                    continue
-                if str(row["status"]) != TemporalCommitmentStatus.DUE.value:
-                    continue
+            for identifier, expected_version in submitted_versions:
+                commitment_id = _identifier(identifier, "commitment_id")
+                version_id = _identifier(expected_version, "version_id")
                 cursor = connection.execute(
                     """
                     UPDATE temporal_commitments
                     SET status = 'surfaced', surfaced_at = ?, updated_at = ?
-                    WHERE id = ? AND status = 'due'
+                    WHERE id = ? AND current_version_id = ? AND status = 'due'
                     """,
-                    (now, now, commitment_id),
+                    (now, now, commitment_id, version_id),
                 )
                 if cursor.rowcount != 1:
                     continue
@@ -541,7 +547,7 @@ class TemporalCommitmentStore:
                     reason_code,
                     TemporalCommitmentStatus.DUE,
                     TemporalCommitmentStatus.SURFACED,
-                    str(row["current_version_id"]),
+                    version_id,
                     now,
                 )
         return tuple(self.get(identifier) for identifier in changed)
@@ -561,6 +567,7 @@ class TemporalCommitmentStore:
         commitment_id: str,
         conversation_id: str,
         *,
+        expected_version_id: str,
         message_id: str | None = None,
     ):
         """Persist one frozen follow-up locally and complete it without a provider call."""
@@ -577,6 +584,8 @@ class TemporalCommitmentStore:
             if row is None:
                 raise StorageNotFoundError("temporal commitment does not exist")
             commitment = temporal_commitment_from_row(row)
+            if commitment.current_version.version_id != expected_version_id:
+                raise StorageConflictError("scheduled follow-up version changed")
             if commitment.current_version.kind is not TemporalCommitmentKind.SCHEDULED_FOLLOWUP:
                 raise StorageConflictError("only a scheduled follow-up can open in chat")
             if commitment.status not in {
@@ -599,9 +608,10 @@ class TemporalCommitmentStore:
                 INSERT INTO messages(
                     id, conversation_id, turn_id, role, origin, content, status,
                     attempt, terminal_reason, participates_in_memory, created_at,
-                    updated_at, completed_at, input_modality, temporal_commitment_id
+                    updated_at, completed_at, input_modality, temporal_commitment_id,
+                    reminder_local_only
                 ) VALUES (?, ?, ?, 'assistant', 'proactive', ?, 'completed', 1,
-                          'completed', 0, ?, ?, ?, 'text', ?)
+                          'completed', 0, ?, ?, ?, 'text', ?, 1)
                 """,
                 (
                     message_id,
@@ -648,7 +658,7 @@ class TemporalCommitmentStore:
                 """
                 SELECT COUNT(*) AS count FROM temporal_commitments
                 WHERE profile_id = ? AND status IN ('draft', 'scheduled', 'due', 'surfaced')
-                  AND source_kind = 'chat'
+                  AND live_source_conversation_id IS NOT NULL
                 """,
                 (DEFAULT_PROFILE_ID,),
             ).fetchone()
@@ -656,7 +666,7 @@ class TemporalCommitmentStore:
             row = self._database.connection.execute(
                 """
                 SELECT COUNT(*) AS count FROM temporal_commitments
-                WHERE profile_id = ? AND source_conversation_id = ?
+                WHERE profile_id = ? AND live_source_conversation_id = ?
                   AND status IN ('draft', 'scheduled', 'due', 'surfaced')
                 """,
                 (DEFAULT_PROFILE_ID, conversation_id),
@@ -690,6 +700,11 @@ class TemporalCommitmentStore:
             previous = TemporalCommitmentStatus(row["status"])
             if previous in {TemporalCommitmentStatus.COMPLETED, TemporalCommitmentStatus.CANCELLED}:
                 raise StorageConflictError("temporal commitment is already terminal")
+            if (
+                previous is TemporalCommitmentStatus.DRAFT
+                and resulting is TemporalCommitmentStatus.COMPLETED
+            ):
+                raise StorageConflictError("unconfirmed temporal commitment cannot be completed")
             timestamp_column = (
                 "completed_at"
                 if resulting is TemporalCommitmentStatus.COMPLETED

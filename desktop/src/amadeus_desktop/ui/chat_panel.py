@@ -15,9 +15,10 @@ from PySide6.QtCore import (
     QRect,
     QSignalBlocker,
     QSize,
-    QTime,
     Qt,
+    QTime,
     QTimer,
+    QTimeZone,
     Signal,
     Slot,
 )
@@ -66,6 +67,7 @@ from amadeus_desktop.storage_models import (
     TemporalCommitmentStatus,
 )
 from amadeus_desktop.temporal_commitments import TemporalDraftSpec
+from amadeus_desktop.temporal_parser import resolve_system_wall_time
 
 _ACTIVE_STATES = {"sending", "waiting_first_chunk", "streaming"}
 _STATE_PRESENTATION = {
@@ -117,16 +119,24 @@ class ReminderConfirmationCard(QFrame):
         self.content.setMaximumHeight(74)
         self.content.setPlaceholderText("提醒内容，最多 500 字")
         self.due = QDateTimeEdit()
+        self.due.setTimeZone(QTimeZone.utc())
         self.due.setCalendarPopup(True)
-        self.due.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.due.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        self._version = version
+        self._displayed_wall: datetime | None = None
         if version.due_at_utc is None:
-            self.due.setDateTime(QDateTime.currentDateTime().addSecs(3600))
+            current = QDateTime.currentDateTime()
+            self.due.setMinimumDateTime(QDateTime(current.date(), current.time(), QTimeZone.utc()))
+            self.due.setSpecialValueText("请选择时间")
+            self.due.setDateTime(self.due.minimumDateTime())
         else:
             local = version.due_at_utc.astimezone()
+            self._displayed_wall = local.replace(tzinfo=None, microsecond=0)
             self.due.setDateTime(
                 QDateTime(
                     QDate(local.year, local.month, local.day),
-                    QTime(local.hour, local.minute),
+                    QTime(local.hour, local.minute, local.second),
+                    QTimeZone.utc(),
                 )
             )
         self.show_content = QCheckBox("允许仅此单项的系统通知显示正文")
@@ -145,9 +155,7 @@ class ReminderConfirmationCard(QFrame):
         self.cancel_button = QPushButton("取消")
         self.open_button = QPushButton("打开提醒页")
         self.save_button.clicked.connect(self._save)
-        self.cancel_button.clicked.connect(
-            lambda: self.cancel_requested.emit(self.commitment_id)
-        )
+        self.cancel_button.clicked.connect(lambda: self.cancel_requested.emit(self.commitment_id))
         self.open_button.clicked.connect(lambda: self.open_requested.emit(self.commitment_id))
 
         editable = not terminal
@@ -182,24 +190,41 @@ class ReminderConfirmationCard(QFrame):
             self.state.setText("状态：内容须为 1–500 字。")
             return
         qvalue = self.due.dateTime()
-        local_due = datetime(
+        if self._version.due_at_utc is None and qvalue == self.due.minimumDateTime():
+            self.state.setText("状态：请选择具体的未来时间。")
+            return
+        wall = datetime(
             qvalue.date().year(),
             qvalue.date().month(),
             qvalue.date().day(),
             qvalue.time().hour(),
             qvalue.time().minute(),
-        ).astimezone()
-        if local_due.astimezone(UTC) <= datetime.now(UTC):
+            qvalue.time().second(),
+        )
+        if self._displayed_wall == wall and self._version.due_at_utc is not None:
+            due = self._version.due_at_utc
+            original = self._version.original_local_time
+            name = self._version.timezone_name
+            offset = self._version.utc_offset_minutes
+        else:
+            local_due = resolve_system_wall_time(wall)
+            if local_due is None:
+                self.state.setText("状态：这个本地时间无法唯一确定，请重新选择。")
+                return
+            due = local_due.astimezone(UTC)
+            original = local_due.isoformat(timespec="seconds")
+            name = getattr(local_due.tzinfo, "key", None) or local_due.tzname() or "local"
+            offset = round(local_due.utcoffset().total_seconds() / 60)
+        if due <= datetime.now(UTC):
             self.state.setText("状态：请选择未来时间。")
             return
-        offset = local_due.utcoffset()
         spec = TemporalDraftSpec(
             TemporalCommitmentKind(str(self.kind.currentData())),
             content,
-            local_due.astimezone(UTC),
-            local_due.isoformat(timespec="minutes"),
-            local_due.tzname() or "local",
-            None if offset is None else round(offset.total_seconds() / 60),
+            due,
+            original,
+            name,
+            offset,
             self.show_content.isChecked(),
         )
         self.save_requested.emit(self.commitment_id, spec)
@@ -1724,9 +1749,7 @@ def _message_spec(
         input_modality,
         None if companion_cue_id is None else str(companion_cue_id),
         None if companion_source_label is None else str(companion_source_label),
-        temporal_commitment
-        if isinstance(temporal_commitment, TemporalCommitment)
-        else None,
+        temporal_commitment if isinstance(temporal_commitment, TemporalCommitment) else None,
     )
 
 

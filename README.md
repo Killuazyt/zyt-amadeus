@@ -14,6 +14,8 @@ P7H adds an immutable request-scoped capability snapshot and auditable, version-
 
 P7I adds provider-free, one-shot exact reminders and scheduled follow-ups. Explicit Chinese or English reminder commands are parsed before model availability checks and become editable local drafts; an unconfirmed draft never fires. Confirmed work is scheduled in-process with one nearest-deadline timer plus calibration polling. Exact reminders use privacy-safe tray notifications, scheduled follow-ups use a local frozen companion line when interaction conditions are safe, and missed work is recovered after resume or the next launch without claiming background delivery while the application is closed.
 
+SQLite v9 preserves the local-only status of reminder conversations after deletion and supports cancelling unconfirmed drafts. Time-zone rules are bundled for offline use. See [AGENTS.md](AGENTS.md) for the remaining Windows desktop checks.
+
 ## P7H validation status
 
 P7H local acceptance completed on 2026-08-18 using only fake credentials and mock transports. The final complete desktop suite passed `985` tests with `3` environment-specific skips in `132.03s`; Ruff, format verification, `compileall`, `pip check`, diff verification, and both source and existing-artifact privacy scans passed. The final source candidate scan covered 246 files with zero violations. The existing build-output scan covered 686 files and 487 archive members with zero violations; P7H did not create a package, onedir, installer, or release artifact.
@@ -38,7 +40,7 @@ The module entry point is:
 .\desktop\.venv\Scripts\python.exe -m amadeus_desktop
 ```
 
-Runtime data is stored under `%LOCALAPPDATA%\Amadeus`; the application keeps `data\amadeus.sqlite3`, managed attachments, settings, imported resources, local persona material, model cache, backups, and redacted logs in separate validated regions. Settings schema v11 and SQLite schema v8 contain only non-secret state and credential references. `amadeus-chat-export/v4` includes chat-sourced reminder versions and content-free audit, `amadeus-memory-export/v3` remains memory-only, and `amadeus-reminder-export/v1` exports reminders with their immutable versions and body-free audit; `amadeus-backup/v2` remains the complete-restoration format. Model Profile, legacy model, ASR, and TTS credentials remain in Windows Credential Manager. Deterministic local simulation is available only through the explicit `--mock-chat` development flag or test injection.
+Runtime data is stored under `%LOCALAPPDATA%\Amadeus`; the application keeps `data\amadeus.sqlite3`, managed attachments, settings, imported resources, local persona material, model cache, backups, and redacted logs in separate validated regions. Settings schema v11 and SQLite schema v9 contain only non-secret state and credential references. `amadeus-chat-export/v4` includes chat-sourced reminder versions and content-free audit, `amadeus-memory-export/v3` remains memory-only, and `amadeus-reminder-export/v1` exports reminders with their immutable versions and body-free audit; `amadeus-backup/v2` remains the complete-restoration format. Model Profile, legacy model, ASR, and TTS credentials remain in Windows Credential Manager. Deterministic local simulation is available only through the explicit `--mock-chat` development flag or test injection.
 
 Prepare or verify the pinned offline model explicitly; normal application startup never downloads it:
 

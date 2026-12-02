@@ -4,6 +4,7 @@ import threading
 from collections.abc import AsyncIterator
 
 import pytest
+from PySide6.QtCore import QThread
 
 from amadeus_desktop.chat_models import (
     ChatRequest,
@@ -425,6 +426,32 @@ def test_fifty_rounds_have_unique_ids_and_no_state_leak(
     assert coordinator.active_request_id is None
     assert not coordinator.has_running_worker
     assert not coordinator.has_active_timers
+
+
+def test_finished_request_remains_owned_until_nonblocking_join_succeeds(
+    qtbot, coordinator_factory, monkeypatch
+) -> None:
+    provider = ScriptedChatProvider(
+        ScriptedScenario.NORMAL, chunks=("完成",), first_delay_ms=0, chunk_delay_ms=0
+    )
+    coordinator = coordinator_factory(provider)
+    native_wait = QThread.wait
+    joins = []
+
+    def delayed_join(thread, timeout=None):
+        # Model a finished signal delivered while native cleanup is still
+        # running. An unbounded join would block the GUI during that interval.
+        assert timeout == 0
+        assert coordinator.active_request_id is not None
+        joins.append(timeout)
+        return len(joins) > 2 and native_wait(thread, 0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(QThread, "wait", delayed_join)
+        assert coordinator.send_message("测试线程清理") is not None
+        wait_until_idle(qtbot, coordinator)
+    assert len(joins) >= 3
+    assert coordinator.turns[0].assistant_message.status is MessageStatus.COMPLETED
 
 
 def test_provider_can_only_switch_when_fully_idle(qtbot, coordinator_factory) -> None:

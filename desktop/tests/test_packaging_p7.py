@@ -194,7 +194,10 @@ def test_pyinstaller_spec_has_p7_resources_and_excludes_unselected_qt_plugins() 
         encoding="utf-8"
     )
 
-    assert 'hiddenimports = ["pywintypes", "win32api", "win32cred", "win32timezone"]' in source
+    assert (
+        'hiddenimports = ["pywintypes", "tzdata", "win32api", "win32cred", "win32timezone"]'
+        in source
+    )
     assert '"pypdf",' in source
     assert "AMADEUS_PYINSTALLER_BUILD_INFO" in source
     assert "AMADEUS_PYINSTALLER_ICON" in source

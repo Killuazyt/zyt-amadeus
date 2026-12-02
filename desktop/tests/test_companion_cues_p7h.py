@@ -371,7 +371,7 @@ def test_due_cues_expire_but_keep_until_resolved_survives(cue_fixture) -> None:
     assert cues.get(expiring.cue_id).status is CompanionCueStatus.EXPIRED
 
 
-def test_v6_database_migrates_to_v8_with_empty_cue_and_temporal_tables(tmp_path) -> None:
+def test_v6_database_migrates_to_v9_with_empty_cue_and_temporal_tables(tmp_path) -> None:
     path = tmp_path / "legacy-v6.sqlite3"
     legacy = sqlite3.connect(path)
     legacy.execute("PRAGMA foreign_keys = ON")
@@ -395,7 +395,7 @@ def test_v6_database_migrates_to_v8_with_empty_cue_and_temporal_tables(tmp_path)
 
     database = SQLiteDatabase(path, backup_dir=tmp_path / "backups").open()
     try:
-        assert database.schema_version == SCHEMA_VERSION == 8
+        assert database.schema_version == SCHEMA_VERSION == 9
         assert (
             database.connection.execute(
                 "SELECT display_name FROM profiles WHERE id = 'legacy'"

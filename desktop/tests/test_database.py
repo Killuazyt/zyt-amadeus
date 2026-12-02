@@ -15,10 +15,10 @@ from amadeus_desktop.database import (
 from amadeus_desktop.memory_store import MemoryStore
 
 
-def test_schema_v8_enables_required_pragmas_and_entities(tmp_path) -> None:
+def test_schema_v9_enables_required_pragmas_and_entities(tmp_path) -> None:
     path = tmp_path / "data" / "amadeus.sqlite3"
     with SQLiteDatabase(path, busy_timeout_ms=3_210) as database:
-        assert database.schema_version == SCHEMA_VERSION == 8
+        assert database.schema_version == SCHEMA_VERSION == 9
         assert database.pragma_value("application_id") == AMADEUS_APPLICATION_ID
         assert str(database.pragma_value("journal_mode")).lower() == "wal"
         assert database.pragma_value("foreign_keys") == 1
@@ -68,7 +68,7 @@ def test_schema_v8_enables_required_pragmas_and_entities(tmp_path) -> None:
     assert path.parent.name == "data"
 
 
-def test_schema_v1_is_backed_up_and_migrated_to_v8_without_losing_data(tmp_path) -> None:
+def test_schema_v1_is_backed_up_and_migrated_to_v9_without_losing_data(tmp_path) -> None:
     path = tmp_path / "amadeus.sqlite3"
     legacy = sqlite3.connect(path)
     legacy.execute("PRAGMA foreign_keys = ON")
@@ -83,7 +83,7 @@ def test_schema_v1_is_backed_up_and_migrated_to_v8_without_losing_data(tmp_path)
     database = SQLiteDatabase(path, backup_dir=tmp_path / "backups").open()
     try:
         assert not database.read_only
-        assert database.schema_version == 8
+        assert database.schema_version == 9
         assert database.pragma_value("application_id") == AMADEUS_APPLICATION_ID
         assert database.last_backup_path is not None
         assert (
@@ -165,7 +165,7 @@ def test_schema_v2_migrates_messages_and_application_identity_without_data_loss(
     backup_path = database.last_backup_path
     try:
         assert not database.read_only
-        assert database.schema_version == 8
+        assert database.schema_version == 9
         assert database.pragma_value("application_id") == AMADEUS_APPLICATION_ID
         row = database.connection.execute(
             "SELECT content, origin, input_modality FROM messages WHERE id = 'm'"
@@ -206,7 +206,7 @@ def test_schema_v2_migrates_messages_and_application_identity_without_data_loss(
         backup.close()
 
 
-def test_schema_v5_to_v8_keeps_history_out_of_deep_backfill_until_user_edit(tmp_path) -> None:
+def test_schema_v5_to_v9_keeps_history_out_of_deep_backfill_until_user_edit(tmp_path) -> None:
     path = tmp_path / "amadeus.sqlite3"
     legacy = sqlite3.connect(path)
     legacy.execute("PRAGMA foreign_keys = ON")
@@ -275,7 +275,7 @@ def test_schema_v5_to_v8_keeps_history_out_of_deep_backfill_until_user_edit(tmp_
 
     database = SQLiteDatabase(path, backup_dir=tmp_path / "backups").open()
     try:
-        assert database.schema_version == 8
+        assert database.schema_version == 9
         assert (
             database.connection.execute(
                 "SELECT deep_memory_eligible FROM memory_versions WHERE id = 'fact-v1'"
@@ -326,7 +326,7 @@ def test_schema_v7_is_backed_up_before_temporal_commitment_migration(tmp_path) -
     database = SQLiteDatabase(path, backup_dir=tmp_path / "backups").open()
     backup_path = database.last_backup_path
     try:
-        assert database.schema_version == 8
+        assert database.schema_version == 9
         assert "temporal_commitments" in table_names(database.connection)
         assert "temporal_commitment_id" in {
             row[1] for row in database.connection.execute("PRAGMA table_info(messages)")

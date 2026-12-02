@@ -53,6 +53,7 @@ RUNTIME_DISTRIBUTIONS = (
     "tokenizers",
     "tqdm",
     "typing-extensions",
+    "tzdata",
     "urllib3",
     "win32-setctime",
 )
@@ -76,7 +77,7 @@ datas = [
     ),
 ]
 binaries = []
-hiddenimports = ["pywintypes", "win32api", "win32cred", "win32timezone"]
+hiddenimports = ["pywintypes", "tzdata", "win32api", "win32cred", "win32timezone"]
 
 # onnxruntime's standard PyInstaller hook already collects its native runtime.
 # collect_all("onnxruntime") would additionally ship quantization tools, test

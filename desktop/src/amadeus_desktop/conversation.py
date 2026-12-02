@@ -338,7 +338,10 @@ class ConversationCoordinator(QObject):
         if index is None:
             return False
         previous = self._turns[index]
-        if previous.assistant_message.status is not MessageStatus.FAILED:
+        if (
+            previous.assistant_message.status is not MessageStatus.FAILED
+            or previous.user_message.reminder_local_only
+        ):
             return False
         retried = replace(
             previous,
@@ -459,14 +462,12 @@ class ConversationCoordinator(QObject):
         deadline = time.monotonic() + wait_ms / 1000
         clean = True
         for context in contexts:
-            if not context.thread.isRunning():
-                continue
             remaining_ms = max(0, round((deadline - time.monotonic()) * 1000))
             if not context.thread.wait(remaining_ms):
                 clean = False
 
         for request_id, context in tuple(self._contexts.items()):
-            if not context.thread.isRunning():
+            if context.thread.wait(0):
                 self._contexts.pop(request_id, None)
                 context.thread.deleteLater()
         self._active_request_id = None
@@ -599,7 +600,6 @@ class ConversationCoordinator(QObject):
         cancellation = CancellationToken()
         thread = QThread(self)
         thread.setObjectName(f"conversation-{request_id[:8]}")
-        thread.setProperty("conversation_request_id", request_id)
         worker = _ProviderWorker(self._provider, request, cancellation)
         worker.moveToThread(thread)
         context = _RequestContext(
@@ -620,7 +620,7 @@ class ConversationCoordinator(QObject):
         worker.failed.connect(self._on_failed)
         worker.done.connect(worker.deleteLater)
         worker.done.connect(thread.quit, Qt.ConnectionType.DirectConnection)
-        thread.finished.connect(self._on_thread_finished)
+        thread.finished.connect(self._on_thread_finished, Qt.ConnectionType.QueuedConnection)
 
         self._set_state(ConversationState.WAITING_FIRST_CHUNK)
         self._first_chunk_timer.setInterval(first_chunk_timeout_ms)
@@ -631,6 +631,8 @@ class ConversationCoordinator(QObject):
         recent_messages: list[PromptMessage] = []
         current_context = None
         for turn in self._turns:
+            if turn.user_message.reminder_local_only or turn.assistant_message.reminder_local_only:
+                continue
             if turn.turn_id == current_turn_id:
                 current_context = turn.companion_context
             recent_messages.append(PromptMessage(PromptRole.USER, turn.user_message.content))
@@ -776,16 +778,19 @@ class ConversationCoordinator(QObject):
 
     @Slot()
     def _on_thread_finished(self) -> None:
-        sender = self.sender()
-        if not isinstance(sender, QThread):
-            return
-        request_id = sender.property("conversation_request_id")
-        if not isinstance(request_id, str):
-            return
-        context = self._contexts.pop(request_id, None)
-        if context is None:
-            return
-        context.thread.wait()
+        # Qt emits finished before native thread-local and deferred QObject
+        # cleanup has completed. Keep the Python wrappers alive and let the UI
+        # dispatch events while that cleanup finishes on the worker.
+        for request_id, context in tuple(self._contexts.items()):
+            if not context.thread.isFinished():
+                continue
+            if not context.thread.wait(0):
+                QTimer.singleShot(10, self, self._on_thread_finished)
+                return
+            self._contexts.pop(request_id)
+            self._release_finished_request(request_id, context)
+
+    def _release_finished_request(self, request_id: str, context: _RequestContext) -> None:
         context.thread.deleteLater()
         if self._active_request_id != request_id:
             return

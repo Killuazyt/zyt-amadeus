@@ -20,6 +20,7 @@ from amadeus_desktop.database import SCHEMA_VERSION, SQLiteDatabase
 from amadeus_desktop.presence import PresenceSnapshot
 from amadeus_desktop.reminder_scheduler import ReminderScheduler
 from amadeus_desktop.storage_models import (
+    StorageConflictError,
     StorageValidationError,
     TemporalCommitmentKind,
     TemporalCommitmentStatus,
@@ -59,6 +60,9 @@ class _Clock:
             "to turn off the oven",
         ),
         ("remind me tomorrow at 3 pm to submit", "reminder", "2026-09-02 15:00", "to submit"),
+        ("remind me at 3:30 pm to submit", "reminder", "2026-09-01 15:30", "to submit"),
+        ("明天下午3:30提醒我开会", "reminder", "2026-09-02 15:30", "开会"),
+        ("明天下午三点十五分提醒我开会30分钟", "reminder", "2026-09-02 15:15", "开会30分钟"),
     ),
 )
 def test_parser_accepts_explicit_bilingual_time_commands(
@@ -105,6 +109,36 @@ def test_parser_refuses_nonexistent_and_duplicated_dst_wall_times() -> None:
     assert duplicated.matched and duplicated.issue == "ambiguous_time"
 
 
+@pytest.mark.parametrize(
+    "text",
+    ("别提醒我交报告", "don't remind me tomorrow", "ask me a question", "普通聊天"),
+)
+def test_parser_leaves_noncommands_to_chat(text) -> None:
+    assert not parse_temporal_intent(text, now=datetime(2026, 9, 1, 12)).matched
+
+
+@pytest.mark.parametrize(
+    "text",
+    ("每天九点提醒我", "今天或明天九点提醒我开会", "十分钟后或二十分钟后提醒我"),
+)
+def test_recurring_and_ambiguous_commands_require_time_edit(text) -> None:
+    result = parse_temporal_intent(text, now=datetime(2026, 9, 1, 12, tzinfo=UTC))
+    assert result.matched and not result.resolved
+    assert result.due_at_utc is None
+
+
+def test_system_zone_uses_future_offset_and_rejects_fold(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "amadeus_desktop.temporal_parser._system_zone", lambda: ZoneInfo("America/New_York")
+    )
+    now = datetime(2026, 3, 1, 12)
+    future = parse_temporal_intent("remind me 2026-03-09 12:30 to call", now=now)
+    assert future.due_at_utc == datetime(2026, 3, 9, 16, 30, tzinfo=UTC)
+    assert future.timezone_name == "America/New_York"
+    fold = parse_temporal_intent("remind me 2026-11-01 01:30 to call", now=now)
+    assert fold.issue == "ambiguous_time"
+
+
 def test_relative_time_is_an_absolute_duration_across_dst_change() -> None:
     zone = ZoneInfo("America/New_York")
     now = datetime(2026, 3, 8, 0, 30, tzinfo=zone)
@@ -124,9 +158,7 @@ def test_yearless_month_day_uses_the_next_future_calendar_date() -> None:
 
     assert parsed.resolved
     assert parsed.due_at_utc is not None
-    assert parsed.due_at_utc.astimezone(zone).strftime("%Y-%m-%d %H:%M") == (
-        "2027-09-01 10:00"
-    )
+    assert parsed.due_at_utc.astimezone(zone).strftime("%Y-%m-%d %H:%M") == ("2027-09-01 10:00")
 
 
 @pytest.fixture
@@ -186,13 +218,37 @@ def test_unconfirmed_draft_never_becomes_due_and_confirmation_is_versioned(
     assert [item.commitment_id for item in first.due] == [draft.commitment_id]
     assert [item.commitment_id for item in first.became_due] == [draft.commitment_id]
     assert store.scan_due().became_due == ()
-    surfaced = store.mark_surfaced(
-        (draft.commitment_id,),
-        reason_code="test_notification",
-    )
+    submitted_versions = ((draft.commitment_id, scheduled.current_version.version_id),)
+    surfaced = store.mark_surfaced(submitted_versions, reason_code="test_notification")
     assert len(surfaced) == 1
     assert surfaced[0].status is TemporalCommitmentStatus.SURFACED
-    assert store.mark_surfaced((draft.commitment_id,), reason_code="duplicate") == ()
+    assert store.mark_surfaced(submitted_versions, reason_code="duplicate") == ()
+
+
+def test_delayed_receipt_cannot_surface_a_rescheduled_version(temporal_store) -> None:
+    clock, _database, _conversations, _conversation, store = temporal_store
+    first_due = clock.value + timedelta(minutes=5)
+    draft = store.create_manual_draft(_spec(first_due))
+    first = store.confirm(draft.commitment_id, _spec(first_due))
+    clock.value = first_due
+    store.scan_due()
+    snoozed = store.snooze(draft.commitment_id, minutes=10)
+    clock.value += timedelta(minutes=10)
+    store.scan_due()
+    assert (
+        store.mark_surfaced(
+            ((first.commitment_id, first.current_version.version_id),),
+            reason_code="system_notification",
+        )
+        == ()
+    )
+    assert store.get(first.commitment_id).status is TemporalCommitmentStatus.DUE
+    assert not any(event.event_type == "surfaced" for event in store.audits(first.commitment_id))
+    surfaced = store.mark_surfaced(
+        ((snoozed.commitment_id, snoozed.current_version.version_id),),
+        reason_code="system_notification",
+    )
+    assert surfaced[0].status is TemporalCommitmentStatus.SURFACED
 
 
 def test_versions_are_immutable_and_audit_contains_no_body(temporal_store) -> None:
@@ -227,10 +283,13 @@ def test_five_year_limit_and_permanent_delete_remove_all_version_text(
 
     store.delete(draft.commitment_id)
 
-    assert database.connection.execute(
-        "SELECT 1 FROM temporal_commitment_versions WHERE commitment_id = ?",
-        (draft.commitment_id,),
-    ).fetchone() is None
+    assert (
+        database.connection.execute(
+            "SELECT 1 FROM temporal_commitment_versions WHERE commitment_id = ?",
+            (draft.commitment_id,),
+        ).fetchone()
+        is None
+    )
     deleted_audit = database.connection.execute(
         """
         SELECT event_type, reason_code FROM temporal_commitment_audit_events
@@ -244,7 +303,7 @@ def test_five_year_limit_and_permanent_delete_remove_all_version_text(
 def test_chat_source_becomes_content_free_tombstone_after_conversation_delete(
     temporal_store,
 ) -> None:
-    clock, _database, conversations, conversation, store = temporal_store
+    clock, database, conversations, conversation, store = temporal_store
     draft = store.create_chat_draft(
         conversation.conversation_id,
         "一小时后提醒我喝水",
@@ -259,6 +318,26 @@ def test_chat_source_becomes_content_free_tombstone_after_conversation_delete(
     assert preserved.live_source_message_id is None
     assert preserved.live_source_conversation_id is None
     assert preserved.current_version.content == "喝水"
+    assert store.active_count_for_conversation() == 0
+    repository = SQLiteExportRepository(database.connection)
+    assert repository.load_chat_bundle().temporal_versions == ()
+    assert repository.load_reminder_bundle().versions[0]["content"] == "喝水"
+
+
+def test_deleted_reminder_turn_stays_in_chat_but_out_of_prompt_and_summary(temporal_store):
+    clock, _database, conversations, conversation, store = temporal_store
+    conversation_id = conversation.conversation_id
+    draft = store.create_chat_draft(
+        conversation_id, "一小时后提醒我保密事项", _spec(clock.value + timedelta(hours=1))
+    )
+    store.delete(draft.commitment_id)
+    stored = conversations.load_message_page(conversation_id).items
+    assert len(stored) == 2 and all(message.reminder_local_only for message in stored)
+    assert conversations.load_recent_valid_messages(conversation_id) == ()
+    assert conversations.load_messages_after(conversation_id) == ()
+    assert conversations.summary_progress(conversation_id).message_count == 0
+    with pytest.raises(StorageConflictError):
+        conversations.set_message_memory_eligibility(stored[0].message_id, True)
 
 
 def test_scheduled_followup_click_writes_frozen_local_line_and_completes(
@@ -281,11 +360,17 @@ def test_scheduled_followup_click_writes_frozen_local_line_and_completes(
             kind=TemporalCommitmentKind.SCHEDULED_FOLLOWUP,
         ),
     )
-    store.scan_due(now=due + timedelta(seconds=1))
+    shown = store.scan_due(now=due + timedelta(seconds=1)).due[0]
+    with pytest.raises(StorageConflictError):
+        store.open_followup_in_chat(
+            draft.commitment_id, conversation.conversation_id, expected_version_id="stale-version"
+        )
+    assert store.get(draft.commitment_id).status is TemporalCommitmentStatus.DUE
 
     message_id = store.open_followup_in_chat(
         draft.commitment_id,
         conversation.conversation_id,
+        expected_version_id=shown.current_version.version_id,
     )
 
     row = database.connection.execute(
@@ -315,9 +400,46 @@ def test_exports_use_v4_and_reminder_v1_without_audit_content(tmp_path, temporal
 
     assert chat["format"] == CHAT_EXPORT_FORMAT == "amadeus-chat-export/v4"
     assert reminders["format"] == REMINDER_EXPORT_FORMAT == "amadeus-reminder-export/v1"
-    assert reminders["database_schema"] == SCHEMA_VERSION == 8
+    assert reminders["database_schema"] == SCHEMA_VERSION == 9
     assert reminders["versions"][0]["content"] == "私密正文"
     assert all("content" not in event for event in reminders["audit_events"])
+
+
+def test_draft_cancellation_never_implies_confirmation_or_delivery(temporal_store) -> None:
+    clock, _database, _conversations, _conversation, store = temporal_store
+    item = store.create_manual_draft(_spec(clock.value + timedelta(minutes=1)))
+    with pytest.raises(StorageConflictError):
+        store.complete(item.commitment_id)
+    cancelled = store.cancel(item.commitment_id)
+    assert cancelled.confirmed_at is None
+    assert cancelled.status is TemporalCommitmentStatus.CANCELLED
+    assert store.scan_due(now=clock.value + timedelta(hours=1)).due == ()
+
+
+def test_snooze_uses_injected_clock_and_preserves_fractional_seconds(temporal_store) -> None:
+    clock, _database, _conversations, _conversation, store = temporal_store
+    spec = _spec(clock.value + timedelta(minutes=1))
+    item = store.create_manual_draft(spec)
+    store.confirm(item.commitment_id, spec)
+    clock.value = clock.value.replace(second=12, microsecond=345000)
+    revised = store.snooze(item.commitment_id)
+    assert revised.current_version.due_at_utc == clock.value + timedelta(minutes=10)
+
+
+def test_due_scan_includes_entire_backlog_and_filters_before_list_limit(temporal_store) -> None:
+    clock, _database, _conversations, _conversation, store = temporal_store
+    due = clock.value + timedelta(minutes=1)
+    spec = _spec(due)
+    for i in range(501):
+        # Stable IDs keep tie ordering deterministic.
+        item = store.create_manual_draft(spec, commitment_id=f"r{i:03d}")
+        store.confirm(item.commitment_id, spec)
+    snapshot = store.scan_due(now=due)
+    assert len(snapshot.due) == len(snapshot.became_due) == 501
+    clock.value = due + timedelta(minutes=1)
+    store.create_manual_draft(_spec(clock.value + timedelta(hours=1)))
+    assert len(store.list(status="outstanding", limit=1)) == 1
+    assert store.scan_due(now=clock.value).became_due == ()
 
 
 class _FakeData(QObject):
@@ -328,7 +450,7 @@ class _FakeData(QObject):
     def __init__(self) -> None:
         super().__init__()
         self.scans = 0
-        self.surfaced: list[tuple[str, ...]] = []
+        self.surfaced: list[tuple[tuple[str, str], ...]] = []
 
     def scan_due_temporal_commitments(self, *, now: datetime | None = None) -> bool:
         del now
@@ -337,12 +459,12 @@ class _FakeData(QObject):
 
     def mark_temporal_commitments_surfaced(
         self,
-        commitment_ids: tuple[str, ...],
+        submitted_versions: tuple[tuple[str, str], ...],
         *,
         reason_code: str,
     ) -> bool:
         del reason_code
-        self.surfaced.append(commitment_ids)
+        self.surfaced.append(submitted_versions)
         return True
 
 
@@ -380,4 +502,4 @@ def test_scheduler_deduplicates_repeated_due_snapshots_before_state_commit(
     scheduler._on_due_scanned(snapshot)
 
     assert len(notifications) == 1
-    assert data.surfaced == [(item.commitment_id,)]
+    assert data.surfaced == [((item.commitment_id, item.current_version.version_id),)]

@@ -73,8 +73,6 @@ from amadeus_desktop.storage_models import (
     StoredMessageRole,
     StoredMessageStatus,
     TemporalCommitment,
-    TemporalCommitmentKind,
-    TemporalCommitmentStatus,
 )
 from amadeus_desktop.temporal_commitments import (
     TemporalCommitmentStore,
@@ -326,7 +324,9 @@ class LocalDataService(QObject):
     companion_cue_changed = Signal(object)
     companion_cue_opened = Signal(str)
     reminders_loaded = Signal(object)
+    reminder_versions_loaded = Signal(str, object)
     temporal_commitment_changed = Signal(object)
+    manual_reminder_created = Signal(str)
     temporal_chat_draft_created = Signal(object)
     temporal_due_scanned = Signal(object)
     temporal_outstanding_count_changed = Signal(int)
@@ -367,6 +367,7 @@ class LocalDataService(QObject):
         self._pending_prompt_preparations: dict[str, _PendingPromptPreparation] = {}
         self._accept_prompt_preparations = True
         self._current_conversation_id: str | None = None
+        self._reminder_filter = ("", "")
         self._next_before_sequence: int | None = None
         self._working_memory_snapshot: WorkingMemorySnapshot | None = None
         self._writable = False
@@ -1266,6 +1267,7 @@ class LocalDataService(QObject):
         conversation_id: str,
         *,
         source_message_id: str | None,
+        refresh_current_only: bool = False,
     ) -> None:
         def operation(stores: LocalDataStores) -> ConversationSnapshot:
             conversation = stores.conversations.get_conversation(conversation_id)
@@ -1283,6 +1285,8 @@ class LocalDataService(QObject):
             return _snapshot_from_page(stores, conversation, page)
 
         def loaded(value: object) -> None:
+            if refresh_current_only and self._current_conversation_id != conversation_id:
+                return
             if source_message_id is not None and isinstance(value, ConversationSnapshot):
                 self.source_context_loaded.emit(value, source_message_id)
             else:
@@ -1329,42 +1333,31 @@ class LocalDataService(QObject):
     def create_temporal_chat_draft(self, user_text: str, spec: TemporalDraftSpec) -> bool:
         conversation_id = self._current_conversation_id
         if not self._writable or conversation_id is None:
-            self.operation_failed.emit("create_temporal_draft", "DatabaseReadOnlyError")
+            self.operation_failed.emit("create_temporal_chat_draft", "DatabaseReadOnlyError")
             return False
 
-        def operation(
-            stores: LocalDataStores,
-        ) -> tuple[TemporalCommitment, ConversationSnapshot]:
-            commitment = stores.temporal_commitments.create_chat_draft(
-                conversation_id,
-                user_text,
-                spec,
-            )
-            conversation = stores.conversations.get_conversation(conversation_id)
-            return commitment, _conversation_snapshot(stores, conversation)
-
-        def completed(value: tuple[TemporalCommitment, ConversationSnapshot]) -> None:
-            commitment, snapshot = value
-            if self._current_conversation_id == conversation_id:
-                self._on_conversation_loaded(
-                    snapshot,
-                    failure_operation="create_temporal_draft",
-                )
+        def completed(commitment: TemporalCommitment) -> None:
             self.temporal_chat_draft_created.emit(commitment)
+            if self._current_conversation_id == conversation_id:
+                self._load_conversation(
+                    conversation_id, source_message_id=None, refresh_current_only=True
+                )
             self.temporal_commitment_changed.emit(commitment)
             self.refresh_history()
             self.refresh_reminders()
 
         request_id = self.runtime.submit(
-            operation,
+            lambda stores: stores.temporal_commitments.create_chat_draft(
+                conversation_id, user_text, spec
+            ),
             priority=DataPriority.FOREGROUND,
             on_success=completed,
             on_failure=lambda category: self.operation_failed.emit(
-                "create_temporal_draft", category
+                "create_temporal_chat_draft", category
             ),
         )
         if request_id is None:
-            self._on_persistence_submission_failed("create_temporal_draft")
+            self._on_persistence_submission_failed("create_temporal_chat_draft")
             return False
         return True
 
@@ -1377,29 +1370,20 @@ class LocalDataService(QObject):
             lambda stores: stores.temporal_commitments.create_manual_draft(spec),
         )
 
-    def refresh_reminders(self, query: str = "", status: str = "") -> None:
-        normalized_status = status.strip()
+    def refresh_reminders(self, query: str | None = None, status: str = "") -> None:
+        if query is not None:
+            self._reminder_filter = (query, status.strip())
+        active_query, active_status = self._reminder_filter
 
         def operation(stores: LocalDataStores) -> ReminderListSnapshot:
-            if normalized_status == "outstanding":
-                commitments = tuple(
-                    commitment
-                    for commitment in stores.temporal_commitments.list(query=query)
-                    if commitment.status
-                    in {
-                        TemporalCommitmentStatus.DUE,
-                        TemporalCommitmentStatus.SURFACED,
-                    }
-                )
-            else:
-                commitments = stores.temporal_commitments.list(
-                    query=query,
-                    status=normalized_status or None,
-                )
+            commitments = stores.temporal_commitments.list(
+                query=active_query,
+                status=active_status or None,
+            )
             return ReminderListSnapshot(
                 commitments,
-                query=str(query),
-                status=normalized_status,
+                query=active_query,
+                status=active_status,
                 outstanding_count=stores.temporal_commitments.outstanding_count(),
             )
 
@@ -1407,6 +1391,16 @@ class LocalDataService(QObject):
             operation,
             priority=DataPriority.INTERACTIVE,
             on_success=self._on_reminders_loaded,
+            on_failure=lambda category: self.operation_failed.emit("reminders", category),
+        )
+        if request_id is None:
+            self._on_persistence_submission_failed("reminders")
+
+    def load_reminder_versions(self, commitment_id: str) -> None:
+        request_id = self.runtime.submit(
+            lambda stores: stores.temporal_commitments.versions(commitment_id),
+            priority=DataPriority.INTERACTIVE,
+            on_success=lambda versions: self.reminder_versions_loaded.emit(commitment_id, versions),
             on_failure=lambda category: self.operation_failed.emit("reminders", category),
         )
         if request_id is None:
@@ -1496,11 +1490,11 @@ class LocalDataService(QObject):
 
     def mark_temporal_commitments_surfaced(
         self,
-        commitment_ids: tuple[str, ...],
+        submitted_versions: tuple[tuple[str, str], ...],
         *,
         reason_code: str,
     ) -> bool:
-        if not commitment_ids:
+        if not self._writable or not submitted_versions:
             return False
 
         def completed(value: object) -> None:
@@ -1516,14 +1510,12 @@ class LocalDataService(QObject):
 
         request_id = self.runtime.submit(
             lambda stores: stores.temporal_commitments.mark_surfaced(
-                commitment_ids,
+                submitted_versions,
                 reason_code=reason_code,
             ),
             priority=DataPriority.FOREGROUND,
             on_success=completed,
-            on_failure=lambda category: self.operation_failed.emit(
-                "surface_reminders", category
-            ),
+            on_failure=lambda category: self.operation_failed.emit("surface_reminders", category),
         )
         if request_id is None:
             self._on_persistence_submission_failed("surface_reminders")
@@ -1548,6 +1540,7 @@ class LocalDataService(QObject):
     def open_temporal_followup(
         self,
         commitment_id: str,
+        version_id: str,
         *,
         conversation_id: str | None = None,
     ) -> bool:
@@ -1560,6 +1553,7 @@ class LocalDataService(QObject):
             stores.temporal_commitments.open_followup_in_chat(
                 commitment_id,
                 target_conversation_id,
+                expected_version_id=version_id,
             )
             conversation = stores.conversations.get_conversation(target_conversation_id)
             return _conversation_snapshot(stores, conversation)
@@ -1598,6 +1592,8 @@ class LocalDataService(QObject):
 
         def completed(value: object) -> None:
             if isinstance(value, TemporalCommitment):
+                if operation_name == "create_temporal_draft":
+                    self.manual_reminder_created.emit(value.commitment_id)
                 self.temporal_commitment_changed.emit(value)
             self.refresh_reminders()
             if self._current_conversation_id is not None:
@@ -1620,6 +1616,8 @@ class LocalDataService(QObject):
     def _on_reminders_loaded(self, value: object) -> None:
         if not isinstance(value, ReminderListSnapshot):
             self.operation_failed.emit("reminders", "InvalidReminderSnapshot")
+            return
+        if (value.query, value.status) != self._reminder_filter:
             return
         self.temporal_outstanding_count_changed.emit(value.outstanding_count)
         self.reminders_loaded.emit(value)
@@ -2620,6 +2618,7 @@ def _chat_message(message: StoredMessage, *, error: str | None = None) -> ChatMe
         companion_source_label=message.companion_source_label,
         temporal_commitment_id=message.temporal_commitment_id,
         temporal_commitment=message.temporal_commitment,
+        reminder_local_only=message.reminder_local_only,
     )
 
 

@@ -393,6 +393,7 @@ def test_restore_pause_failure_never_starts_prebackup_or_replacement_and_resumes
     payload = _validated_restore_payload(tmp_path)
     proactive_starts: list[bool] = []
     memory_resumes: list[bool] = []
+    reminder_starts: list[bool] = []
     submissions: list[object] = []
     discarded: list[ValidatedRestorePayload] = []
 
@@ -429,6 +430,11 @@ def test_restore_pause_failure_never_starts_prebackup_or_replacement_and_resumes
                 lambda: memory_resumes.append(True),
             )
             patch.setattr(
+                controller.reminder_scheduler,
+                "start",
+                lambda: reminder_starts.append(True),
+            )
+            patch.setattr(
                 controller.data_runtime,
                 "submit",
                 lambda *args, **kwargs: submissions.append((args, kwargs)),
@@ -451,6 +457,7 @@ def test_restore_pause_failure_never_starts_prebackup_or_replacement_and_resumes
         assert discarded == [payload]
         assert proactive_starts
         assert memory_resumes
+        assert reminder_starts == [True]
         assert controller._staged_restore is None
         assert controller._data_change_state == "idle"
         assert controller._conversation_switch_pending is False

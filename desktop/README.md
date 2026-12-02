@@ -26,10 +26,10 @@ and explicitly shared visual frames. It also adds user-reviewed companion cues b
 versions, an off-by-default contextual-follow-up switch, one-shot privacy-safe bubbles, local-only cue
 opening, and a cue-management view. P7I adds editable local reminder drafts, explicit confirmation,
 immutable task versions, a single in-process scheduler, privacy-safe tray delivery, local scheduled
-follow-up bubbles, and missed-task recovery on resume or next launch. SQLite is schema v8, settings
+follow-up bubbles, and missed-task recovery on resume or next launch. SQLite is schema v9, settings
 are schema v11, chat export is v4, memory export is v3, reminder export is v1, and the backup remains
-v2. P7I is implemented but has not yet run its validation matrix. See
-[P7H-ACCEPTANCE.md](P7H-ACCEPTANCE.md) for the last completed phase evidence.
+v2. Windows time-zone resolution uses the pinned offline tzdata distribution. The remaining P7I
+hardware check and final-candidate gates are tracked in [AGENTS.md](../AGENTS.md).
 
 ## Development commands
 

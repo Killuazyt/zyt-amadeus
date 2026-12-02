@@ -521,12 +521,14 @@ class ConversationStore:
         now = encode_utc(self._clock())
         with self._database.transaction() as connection:
             row = connection.execute(
-                "SELECT origin FROM messages WHERE id = ?", (message_id,)
+                "SELECT origin, reminder_local_only FROM messages WHERE id = ?", (message_id,)
             ).fetchone()
             if row is None:
                 raise StorageNotFoundError("message does not exist")
             if participates and row["origin"] == StoredMessageOrigin.PROACTIVE.value:
                 raise StorageConflictError("proactive messages cannot participate in memory")
+            if participates and row["reminder_local_only"]:
+                raise StorageConflictError("local reminder messages cannot participate in memory")
             cursor = connection.execute(
                 """
                 UPDATE messages SET participates_in_memory = ?, updated_at = ? WHERE id = ?
@@ -620,6 +622,7 @@ class ConversationStore:
             SELECT * FROM messages
             WHERE conversation_id = ?
               AND origin = 'conversation'
+              AND reminder_local_only = 0
               AND ((role = 'user' AND status = 'completed')
                    OR (role = 'assistant' AND status IN ('completed', 'stopped')
                        AND LENGTH(content) > 0))
@@ -668,6 +671,7 @@ class ConversationStore:
             SELECT * FROM messages
             WHERE conversation_id = ? AND sequence > ?
               AND origin = 'conversation'
+              AND reminder_local_only = 0
               AND ((role = 'user' AND status = 'completed')
                    OR (role = 'assistant' AND status IN ('completed', 'stopped')
                        AND LENGTH(content) > 0))
@@ -754,6 +758,7 @@ class ConversationStore:
             FROM messages
             WHERE conversation_id = ? AND sequence > ?
               AND origin = 'conversation'
+              AND reminder_local_only = 0
               AND ((role = 'user' AND status = 'completed')
                    OR (role = 'assistant' AND status IN ('completed', 'stopped')
                        AND LENGTH(content) > 0))
@@ -899,9 +904,7 @@ class ConversationStore:
         return tuple(
             replace(
                 message,
-                temporal_commitment=temporal_records.get(
-                    message.temporal_commitment_id or ""
-                ),
+                temporal_commitment=temporal_records.get(message.temporal_commitment_id or ""),
             )
             for message in messages
         )
@@ -1822,6 +1825,11 @@ def _message_from_row(row: sqlite3.Row) -> StoredMessage:
         model_name=row["model_name"],
         failure_code=row["failure_code"],
         participates_in_memory=bool(row["participates_in_memory"]),
+        reminder_local_only=(
+            bool(row["reminder_local_only"])
+            if "reminder_local_only" in row.keys()  # noqa: SIM118 - sqlite3.Row iterates values
+            else False
+        ),
         created_at=_required_datetime(row["created_at"]),
         updated_at=_required_datetime(row["updated_at"]),
         completed_at=decode_utc(row["completed_at"]),

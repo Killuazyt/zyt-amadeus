@@ -427,7 +427,8 @@ class SQLiteExportRepository:
                        created_at, updated_at, confirmed_at, due_detected_at,
                        surfaced_at, completed_at, cancelled_at
                 FROM temporal_commitments
-                WHERE source_kind = 'chat'
+                WHERE source_kind = 'chat' AND live_source_conversation_id IS NOT NULL
+                  AND live_source_message_id IS NOT NULL
                 ORDER BY created_at, id
                 """
             )
@@ -439,7 +440,8 @@ class SQLiteExportRepository:
                        v.supersedes_version_id, v.created_at
                 FROM temporal_commitment_versions v
                 JOIN temporal_commitments c ON c.id = v.commitment_id
-                WHERE c.source_kind = 'chat'
+                WHERE c.source_kind = 'chat' AND c.live_source_conversation_id IS NOT NULL
+                  AND c.live_source_message_id IS NOT NULL
                 ORDER BY v.commitment_id, v.version_number, v.id
                 """
             )
@@ -450,8 +452,9 @@ class SQLiteExportRepository:
                        a.version_id, a.occurred_at
                 FROM temporal_commitment_audit_events a
                 JOIN temporal_commitments c ON c.id = a.commitment_id
-                WHERE c.source_kind = 'chat'
-                ORDER BY a.occurred_at, a.id
+                WHERE c.source_kind = 'chat' AND c.live_source_conversation_id IS NOT NULL
+                  AND c.live_source_message_id IS NOT NULL
+                ORDER BY a.occurred_at, a.rowid
                 """
             )
         return ChatExportBundle(
@@ -499,7 +502,7 @@ class SQLiteExportRepository:
             SELECT id, profile_id, commitment_id, event_type, reason_code,
                    previous_status, resulting_status, version_id, occurred_at
             FROM temporal_commitment_audit_events
-            ORDER BY occurred_at, id
+            ORDER BY occurred_at, rowid
             """
         )
         return ReminderExportBundle(schema, commitments, versions, audit_events)

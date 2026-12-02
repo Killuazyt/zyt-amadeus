@@ -190,6 +190,7 @@ class ChatMessage:
     companion_source_label: str | None = None
     temporal_commitment_id: str | None = None
     temporal_commitment: object | None = None
+    reminder_local_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

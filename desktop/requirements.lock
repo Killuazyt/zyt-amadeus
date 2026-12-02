@@ -107,6 +107,8 @@ typing-extensions==4.16.0
     # via
     #   anyio
     #   huggingface-hub
+tzdata==2026.6
+    # via amadeus-desktop (pyproject.toml)
 urllib3==2.7.0
     # via requests
 win32-setctime==1.2.0

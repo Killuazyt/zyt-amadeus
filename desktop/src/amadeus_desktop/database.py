@@ -1,4 +1,4 @@
-"""SQLite schema v8, consistent migration backups, and fail-closed opening."""
+"""SQLite schema v9, consistent migration backups, and fail-closed opening."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 AMADEUS_APPLICATION_ID = int.from_bytes(b"AMDS", "big")
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 
@@ -1185,8 +1185,7 @@ def _migrate_to_v7(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
-_SCHEMA_V8: tuple[str, ...] = (
-    """
+_TEMPORAL_COMMITMENTS_TABLE = """
     CREATE TABLE temporal_commitments (
         id TEXT PRIMARY KEY,
         profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
@@ -1216,11 +1215,17 @@ _SCHEMA_V8: tuple[str, ...] = (
             (source_kind = 'chat' AND source_message_id IS NOT NULL
                 AND source_conversation_id IS NOT NULL)
         ),
-        CHECK (status = 'draft' OR confirmed_at IS NOT NULL),
+        CHECK ({confirmation_check}),
         CHECK (status <> 'completed' OR completed_at IS NOT NULL),
         CHECK (status <> 'cancelled' OR cancelled_at IS NOT NULL)
     )
-    """,
+    """
+
+
+_SCHEMA_V8: tuple[str, ...] = (
+    _TEMPORAL_COMMITMENTS_TABLE.format(
+        confirmation_check="status = 'draft' OR confirmed_at IS NOT NULL"
+    ),
     """
     CREATE TABLE temporal_commitment_versions (
         id TEXT PRIMARY KEY,
@@ -1338,6 +1343,65 @@ def _migrate_to_v8(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _migrate_to_v9(connection: sqlite3.Connection) -> None:
+    # Keep both incoming FKs (versions and chat cards) intact while replacing
+    # the v8 CHECK that incorrectly required confirmation to cancel a draft.
+    schema_objects = connection.execute(
+        """
+        SELECT sql FROM sqlite_schema
+        WHERE tbl_name = 'temporal_commitments' AND type IN ('index', 'trigger')
+          AND sql IS NOT NULL
+        """
+    ).fetchall()
+    connection.execute("CREATE TEMP TABLE temporal_v8_rows AS SELECT * FROM temporal_commitments")
+    connection.execute("DROP TABLE temporal_commitments")
+    connection.execute(
+        _TEMPORAL_COMMITMENTS_TABLE.format(
+            confirmation_check="status IN ('draft', 'cancelled') OR confirmed_at IS NOT NULL"
+        )
+    )
+    connection.execute("INSERT INTO temporal_commitments SELECT * FROM temporal_v8_rows")
+    connection.execute("DROP TABLE temporal_v8_rows")
+    for (definition,) in schema_objects:
+        connection.execute(definition)
+
+    connection.execute(
+        """
+        ALTER TABLE messages ADD COLUMN reminder_local_only INTEGER NOT NULL DEFAULT 0
+            CHECK (reminder_local_only IN (0, 1))
+        """
+    )
+    # v8 cleared the FK when a reminder was deleted. Production confirmation
+    # cards still carry the fixed local text; follow-ups have a reserved turn ID.
+    connection.execute(
+        """
+        UPDATE messages SET reminder_local_only = 1
+        WHERE (conversation_id, turn_id) IN (
+            SELECT conversation_id, turn_id FROM messages
+            WHERE temporal_commitment_id IS NOT NULL
+               OR (role = 'assistant' AND participates_in_memory = 0 AND (
+                    (origin = 'proactive' AND turn_id GLOB 'temporal-followup:*')
+                    OR (origin = 'conversation' AND provider_name IS NULL
+                        AND model_name IS NULL AND content = ?)
+               ))
+        )
+        """,
+        ("我先把时间和内容列出来；只有你确认后，我才会安排。",),
+    )
+    # A cumulative summary covering a local-only turn could repeat its text.
+    # Keep earlier summaries; the normal summary job rebuilds from eligible chat.
+    connection.execute(
+        """
+        DELETE FROM conversation_summaries AS s
+        WHERE EXISTS (
+            SELECT 1 FROM messages AS m
+            WHERE m.conversation_id = s.conversation_id AND m.reminder_local_only = 1
+              AND m.sequence <= s.covers_through_sequence
+        )
+        """
+    )
+
+
 _DEFAULT_MIGRATIONS: Mapping[int, Migration] = {
     1: _migrate_to_v1,
     2: _migrate_to_v2,
@@ -1347,6 +1411,7 @@ _DEFAULT_MIGRATIONS: Mapping[int, Migration] = {
     6: _migrate_to_v6,
     7: _migrate_to_v7,
     8: _migrate_to_v8,
+    9: _migrate_to_v9,
 }
 _REQUIRED_TABLES = {
     "profiles",
@@ -1544,6 +1609,7 @@ _REQUIRED_COLUMNS = {
         "input_modality",
         "companion_cue_id",
         "temporal_commitment_id",
+        "reminder_local_only",
     },
     "attachments": {
         "id",
@@ -2150,14 +2216,26 @@ class SQLiteDatabase:
         return self.connection.execute(f"PRAGMA {name}").fetchone()[0]
 
     def _apply_migrations(self, current_version: int) -> None:
-        with self.transaction() as connection:
-            for target_version in range(current_version + 1, SCHEMA_VERSION + 1):
-                migration = self._migrations.get(target_version)
-                if migration is None:
-                    raise DatabaseMigrationError(f"missing migration for schema {target_version}")
-                migration(connection)
-                connection.execute(f"PRAGMA user_version = {target_version}")
-            self._validate_schema(connection)
+        # SQLite applies inbound ON DELETE actions during a table rebuild.
+        # Suspend FK actions only on this private migration connection. The
+        # final integrity/foreign_key_check runs inside the same transaction.
+        rebuilding_existing_reminders = current_version == 8
+        if rebuilding_existing_reminders:
+            self.connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.transaction() as connection:
+                for target_version in range(current_version + 1, SCHEMA_VERSION + 1):
+                    migration = self._migrations.get(target_version)
+                    if migration is None:
+                        raise DatabaseMigrationError(
+                            f"missing migration for schema {target_version}"
+                        )
+                    migration(connection)
+                    connection.execute(f"PRAGMA user_version = {target_version}")
+                self._validate_schema(connection)
+        finally:
+            if rebuilding_existing_reminders:
+                self.connection.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
     def _validate_schema(connection: sqlite3.Connection) -> None:

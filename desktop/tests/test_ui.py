@@ -345,6 +345,56 @@ def test_unconfigured_controller_creates_local_reminder_without_provider(
         controller.request_exit()
 
 
+def test_new_reminder_selection_and_filtered_refresh(qapp, qtbot, tmp_path) -> None:
+    controller = make_controller(qapp, tmp_path, tray_available=False)
+    page = controller.reminders_page
+    try:
+        qtbot.waitUntil(lambda: controller._data_initialized, timeout=5_000)
+        controller.show_reminders_settings()
+        page.search.setText("absent")
+        page.filter.setCurrentIndex(page.filter.findData("outstanding"))
+        page.new_button.click()
+        qtbot.waitUntil(lambda: page.selected_id is not None, timeout=5_000)
+        assert page.search.text() == ""
+        assert page.filter.currentData() == ""
+        assert page.content.toPlainText() == "新提醒"
+
+        page.filter.setCurrentIndex(page.filter.findData("draft"))
+        snapshots = []
+        controller.data_service.reminders_loaded.connect(snapshots.append)
+        with qtbot.waitSignal(controller.data_service.reminders_loaded, timeout=5_000):
+            controller.data_service.refresh_reminders()
+        assert snapshots[-1].status == "draft"
+        assert len(snapshots[-1].commitments) == 1
+    finally:
+        controller.request_exit()
+
+
+def test_failed_reminder_write_keeps_composer_and_allows_retry(qapp, qtbot, tmp_path, monkeypatch):
+    from amadeus_desktop.temporal_commitments import TemporalCommitmentStore
+
+    def fail_write(*args, **kwargs):
+        raise RuntimeError("synthetic")
+
+    controller = make_controller(qapp, tmp_path, tray_available=False)
+    panel = controller.chat_panel
+    try:
+        qtbot.waitUntil(lambda: controller._data_initialized, timeout=5_000)
+        text = "十分钟后提醒我交报告"
+        panel.input.setPlainText(text)
+        with monkeypatch.context() as patch:
+            patch.setattr(TemporalCommitmentStore, "create_chat_draft", fail_write)
+            with qtbot.waitSignal(controller.data_service.operation_failed, timeout=5_000):
+                panel.action_button.click()
+        assert panel.input.toPlainText() == text
+        assert panel.action_button.isEnabled()
+        with qtbot.waitSignal(controller.data_service.temporal_chat_draft_created, timeout=5_000):
+            panel.action_button.click()
+        assert panel.input.toPlainText() == ""
+    finally:
+        controller.request_exit()
+
+
 def test_mock_chat_requires_explicit_runtime_flag(qapp, qtbot, tmp_path) -> None:
     controller = make_controller(
         qapp,
