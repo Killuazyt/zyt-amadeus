@@ -149,6 +149,7 @@ from amadeus_desktop.speech import MiMoSpeechClient, MiMoSpeechConfig, SpeechTok
 from amadeus_desktop.speech_runtime import SpeechNetworkRuntime
 from amadeus_desktop.storage_models import (
     Conversation,
+    MessagePage,
     PersonaKnowledgeDraft,
     TemporalCommitment,
     TemporalCommitmentKind,
@@ -197,6 +198,14 @@ class _SendAction:
 
 _AUTOSTART_RECONCILE_WARNING = "Windows 开机启动状态已同步，但设置文件未能保存。"
 _FOREGROUND_LANE_TIMEOUT_MS = 2_000
+
+
+@dataclass(slots=True)
+class _HistorySourcePreview:
+    conversation: Conversation
+    message_id: str
+    before_sequence: int | None
+    loading: bool = False
 
 
 class ApplicationController:
@@ -719,7 +728,7 @@ class ApplicationController:
         self.history_page = self.settings_window.history_page
         self._history_search_request = 0
         self._history_search_cursor: tuple[datetime, str] | None = None
-        self._history_source_preview: Conversation | None = None
+        self._history_source_preview: _HistorySourcePreview | None = None
         self.memory_page = self.settings_window.memory_page
         self.reminders_page = self.settings_window.reminders_page
         self.proactive_page = self.settings_window.proactive_page
@@ -993,8 +1002,14 @@ class ApplicationController:
         self.memory_page.clear_all_requested.connect(self._request_clear_all_memories)
         self.diagnostics_page.refresh_requested.connect(self._refresh_diagnostics)
         self.settings_window.page_changed.connect(self._on_settings_page_changed)
+        self.settings_window.visibility_changed.connect(self._on_settings_visibility_changed)
+
+    def _on_settings_visibility_changed(self, visible: bool) -> None:
+        if not visible:
+            self.data_service.invalidate_source_context()
 
     def _on_settings_page_changed(self, page: str) -> None:
+        self.data_service.invalidate_source_context()
         if page == "history":
             self.data_service.refresh_history()
         elif page == "memory":
@@ -2313,6 +2328,7 @@ class ApplicationController:
         self.data_service.layer_sources_loaded.connect(self.memory_page.set_layer_sources)
         self.data_service.layer_versions_loaded.connect(self.memory_page.set_versions)
         self.data_service.deletion_impact_loaded.connect(self.memory_page.confirm_delete_impact)
+        self.data_service.source_context_requested.connect(self._clear_source_preview)
         self.data_service.source_context_loaded.connect(self._on_source_context_loaded)
         self.data_service.operation_failed.connect(self._on_data_operation_failed)
         self.data_service.companion_cue_changed.connect(self._on_companion_cue_changed)
@@ -2354,6 +2370,9 @@ class ApplicationController:
         self.history_page.clear_history_requested.connect(self._request_clear_history)
         self.history_page.load_older_messages_requested.connect(
             self._request_older_history_messages
+        )
+        self.history_page.open_source_conversation_requested.connect(
+            self._request_conversation_switch
         )
 
         self.memory_page.refresh_requested.connect(self.data_service.refresh_memories)
@@ -2511,9 +2530,10 @@ class ApplicationController:
         if preview is None:
             self.history_page.set_conversations(conversations, effective_selected_id)
         else:
-            if all(row.conversation_id != preview.conversation_id for row in conversations):
-                conversations = (*conversations, preview)
-            self.history_page.set_conversations(conversations, preview.conversation_id)
+            source = preview.conversation
+            if all(row.conversation_id != source.conversation_id for row in conversations):
+                conversations = (*conversations, source)
+            self.history_page.set_conversations(conversations, source.conversation_id)
         self._refresh_history_search()
 
     def _refresh_history_search(self) -> None:
@@ -2578,6 +2598,7 @@ class ApplicationController:
         if (
             conversation_id == self.data_service.current_conversation_id
             and self._history_source_preview is None
+            and self.history_page.message_ids
         ):
             self.chat_panel.set_conversation_switch_pending(False)
             return
@@ -2661,12 +2682,56 @@ class ApplicationController:
             self._execute_clear_history()
 
     def _request_older_history_messages(self, conversation_id: str) -> None:
+        preview = self._history_source_preview
+        if preview is None:
+            if conversation_id == self.data_service.current_conversation_id:
+                self.data_service.load_older_messages()
+            return
+        if (
+            conversation_id != preview.conversation.conversation_id
+            or preview.loading
+            or preview.before_sequence is None
+        ):
+            return
+        preview.loading = True
+        self.history_page.set_source_page_loading(True)
+
+        def loaded(page: MessagePage) -> None:
+            if self._history_source_preview is not preview:
+                return
+            preview.loading = False
+            preview.before_sequence = page.next_before_sequence
+            self.history_page.set_messages(
+                conversation_id,
+                page.items,
+                prepend=True,
+                has_older=page.next_before_sequence is not None,
+                source_preview=True,
+            )
+            self.history_page.set_status("")
+
+        def failed(category: str) -> None:
+            if self._history_source_preview is not preview:
+                return
+            if category == "StorageNotFoundError":
+                self._clear_source_preview()
+                self.history_page.set_status("原消息已不可用。", error=True)
+            else:
+                preview.loading = False
+                self.history_page.set_source_page_loading(False)
+                self.history_page.set_status("未能加载更早的消息，可再次点击重试。", error=True)
+
+        self.data_service.load_older_source_messages(
+            conversation_id, preview.message_id, preview.before_sequence, loaded, failed
+        )
+
+    def _clear_source_preview(self) -> None:
         if self._history_source_preview is not None:
-            self._request_conversation_switch(conversation_id)
-        elif conversation_id == self.data_service.current_conversation_id:
-            self.data_service.load_older_messages()
+            self._history_source_preview = None
+            self.history_page.clear_source_preview()
 
     def _start_conversation_change(self, kind: str, target: str | None = None) -> None:
+        self.data_service.invalidate_source_context()
         self._conversation_switch_pending = True
         self._pending_conversation_change_kind = kind
         self._pending_conversation_change_target = target
@@ -2947,15 +3012,20 @@ class ApplicationController:
         snapshot_object: object,
         message_id: str,
     ) -> None:
-        if not isinstance(snapshot_object, ConversationSnapshot):
+        if (
+            self._exiting
+            or self._conversation_switch_pending
+            or not isinstance(snapshot_object, ConversationSnapshot)
+            or snapshot_object.conversation is None
+        ):
             return
-        conversation_id = (
-            ""
-            if snapshot_object.conversation is None
-            else snapshot_object.conversation.conversation_id
-        )
+        conversation = snapshot_object.conversation
+        conversation_id = conversation.conversation_id
         self.history_page.clear_search()
-        self._history_source_preview = snapshot_object.conversation
+        self._history_source_preview = _HistorySourcePreview(
+            conversation, message_id, snapshot_object.next_before_sequence
+        )
+        self.history_page.set_status("")
         self.settings_window.show_and_activate("history")
         self.history_page.set_conversations(snapshot_object.conversations, conversation_id)
         self.history_page.set_messages(
@@ -2974,6 +3044,18 @@ class ApplicationController:
         )
         self._last_safe_error_category = "storage_error"
         self.proactive_interactions.persistence_failed(operation, category)
+        if operation == "source_context":
+            page = {
+                "memory": self.memory_page,
+                "reminders": self.reminders_page,
+            }.get(self.settings_window.current_page, self.history_page)
+            message = (
+                "原消息已不可用。"
+                if category == "StorageNotFoundError"
+                else "未能打开来源消息，可再次点击重试。"
+            )
+            page.set_status(message, error=True)
+            return
         if operation == "count_active_reminders":
             self._pending_temporal_history_action = None
         if operation == "clear_memories":

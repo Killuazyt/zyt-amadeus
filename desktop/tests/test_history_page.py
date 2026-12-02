@@ -113,6 +113,60 @@ def test_shutdown_recovery_is_not_labeled_as_user_stop(qtbot) -> None:
     assert page.message_view.topLevelItem(0).text(2) == "应用退出时已停止"
 
 
+def test_source_preview_paging_keeps_selection_and_visible_row(qtbot) -> None:
+    page = make_page(qtbot)
+    page.resize(680, 440)
+    page.show()
+    page.set_conversations([{"id": "source", "title": "一段旧会话"}])
+    messages = [{"id": f"m{i}", "content": f"合成消息 {i}"} for i in range(80)]
+    page.set_messages("source", messages[40:], has_older=True, source_preview=True)
+    assert page.focus_message("m79")
+    view = page.message_view
+    selected = view.currentItem()
+    bar = view.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 100)
+    bar.setValue(bar.maximum() // 2 + 3)
+    anchor = view.itemAt(0, 0)
+    assert anchor is not None and anchor is not selected
+    old_y = view.visualItemRect(anchor).top()
+
+    earlier = []
+    opened = []
+    page.load_older_messages_requested.connect(earlier.append)
+    page.open_source_conversation_requested.connect(opened.append)
+    page.load_older_button.click()
+    page.load_older_button.click()
+    assert earlier == ["source"]
+    assert not page.load_older_button.isEnabled()
+    assert page.open_source_button.isEnabled()
+    page.set_source_page_loading(False)
+    page.load_older_button.click()
+    assert earlier == ["source", "source"]
+    page.set_messages("source", messages[:41], prepend=True, source_preview=True)
+    assert page.message_ids == tuple(f"m{i}" for i in range(80))
+    assert view.currentItem() is selected
+    assert view.itemAt(0, 0) is anchor
+    assert view.visualItemRect(anchor).top() == old_y
+    assert page.load_older_button.isHidden()
+    assert opened == []
+    page.open_source_button.click()
+    assert opened == ["source"]
+
+
+def test_switching_to_regular_history_discards_late_source_rows(qtbot) -> None:
+    page = make_page(qtbot)
+    page.set_conversations([{"id": "source", "title": "来源"}, {"id": "chat", "title": "聊天"}])
+    page.set_messages("source", [{"id": "m1"}], has_older=True, source_preview=True)
+    page.load_older_button.click()
+    page.set_messages("chat", [{"id": "m2"}], has_older=True)
+    page.set_messages("source", [{"id": "m0"}], prepend=True, source_preview=True)
+    assert page.current_conversation_id == "chat"
+    assert page.message_ids == ("m2",)
+    assert page.open_source_button.isHidden()
+    assert not page.load_older_button.isHidden()
+    assert page.load_older_button.isEnabled()
+
+
 def test_rename_trims_title_and_ignores_cancel_or_unchanged(monkeypatch, qtbot) -> None:
     page = make_page(qtbot)
     page.set_conversations([{"id": "c1", "title": "旧名称"}])

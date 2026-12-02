@@ -313,6 +313,7 @@ class LocalDataService(QObject):
     layer_sources_loaded = Signal(str, str, object)
     layer_versions_loaded = Signal(str, str, object)
     deletion_impact_loaded = Signal(str, str, object)
+    source_context_requested = Signal(str, str)
     source_context_loaded = Signal(object, str)
     operation_failed = Signal(str, str)
     write_availability_changed = Signal(bool)
@@ -371,6 +372,7 @@ class LocalDataService(QObject):
         self._current_conversation_id: str | None = None
         self._reminder_filter = ("", "")
         self._next_before_sequence: int | None = None
+        self._source_context_generation = 0
         self._working_memory_snapshot: WorkingMemorySnapshot | None = None
         self._writable = False
         self._provider_name: str | None = None
@@ -1158,7 +1160,7 @@ class LocalDataService(QObject):
             on_failure("DataThreadStopped")
 
     def switch_conversation(self, conversation_id: str) -> None:
-        self._load_conversation(conversation_id, source_message_id=None)
+        self._load_conversation(conversation_id)
 
     def create_conversation(self) -> None:
         if not self._writable:
@@ -1285,47 +1287,80 @@ class LocalDataService(QObject):
             self._on_persistence_submission_failed("older_messages")
 
     def load_source_context(self, conversation_id: str, message_id: str) -> None:
-        self._load_conversation(conversation_id, source_message_id=message_id)
+        self.invalidate_source_context()
+        generation = self._source_context_generation
+        self.source_context_requested.emit(conversation_id, message_id)
+
+        def operation(stores: LocalDataStores) -> ConversationSnapshot:
+            conversation = stores.conversations.get_conversation(conversation_id)
+            page = stores.conversations.load_message_context(
+                conversation_id, message_id, limit=MESSAGE_PAGE_SIZE
+            )
+            return _snapshot_from_page(stores, conversation, page)
+
+        def loaded(snapshot: ConversationSnapshot) -> None:
+            if generation == self._source_context_generation:
+                self.source_context_loaded.emit(snapshot, message_id)
+
+        def failed(category: str) -> None:
+            if generation == self._source_context_generation:
+                self.operation_failed.emit("source_context", category)
+
+        request_id = self.runtime.submit(
+            operation, priority=DataPriority.INTERACTIVE, on_success=loaded, on_failure=failed
+        )
+        if request_id is None:
+            failed("DataThreadStopped")
+
+    def invalidate_source_context(self) -> None:
+        """Discard outstanding source opens when the history view leaves its preview."""
+        self._source_context_generation += 1
+
+    def load_older_source_messages(
+        self,
+        conversation_id: str,
+        source_message_id: str,
+        before_sequence: int,
+        on_success: Callable[[MessagePage], None],
+        on_failure: Callable[[str], None],
+    ) -> None:
+        request_id = self.runtime.submit(
+            lambda stores: stores.conversations.load_message_context(
+                conversation_id,
+                source_message_id,
+                limit=MESSAGE_PAGE_SIZE,
+                before_sequence=before_sequence,
+            ),
+            priority=DataPriority.INTERACTIVE,
+            on_success=on_success,
+            on_failure=on_failure,
+        )
+        if request_id is None:
+            on_failure("DataThreadStopped")
 
     def _load_conversation(
         self,
         conversation_id: str,
         *,
-        source_message_id: str | None,
         refresh_current_only: bool = False,
     ) -> None:
         def operation(stores: LocalDataStores) -> ConversationSnapshot:
             conversation = stores.conversations.get_conversation(conversation_id)
-            page = (
-                stores.conversations.load_message_context(
-                    conversation_id,
-                    source_message_id,
-                    limit=MESSAGE_PAGE_SIZE,
-                )
-                if source_message_id is not None
-                else stores.conversations.load_message_page(
-                    conversation_id, limit=MESSAGE_PAGE_SIZE
-                )
-            )
-            return _snapshot_from_page(stores, conversation, page)
+            return _conversation_snapshot(stores, conversation)
 
         def loaded(value: object) -> None:
             if refresh_current_only and self._current_conversation_id != conversation_id:
                 return
-            if source_message_id is not None and isinstance(value, ConversationSnapshot):
-                self.source_context_loaded.emit(value, source_message_id)
-            else:
-                self._on_conversation_loaded(value)
+            self._on_conversation_loaded(value)
 
-        operation_name = "conversation" if source_message_id is None else "source_context"
         request_id = self.runtime.submit(
             operation,
             priority=DataPriority.INTERACTIVE,
             on_success=loaded,
-            on_failure=lambda category: self.operation_failed.emit(operation_name, category),
+            on_failure=lambda category: self.operation_failed.emit("conversation", category),
         )
         if request_id is None:
-            self._on_persistence_submission_failed(operation_name)
+            self._on_persistence_submission_failed("conversation")
 
     def _on_conversation_loaded(
         self,
@@ -1364,9 +1399,7 @@ class LocalDataService(QObject):
         def completed(commitment: TemporalCommitment) -> None:
             self.temporal_chat_draft_created.emit(commitment)
             if self._current_conversation_id == conversation_id:
-                self._load_conversation(
-                    conversation_id, source_message_id=None, refresh_current_only=True
-                )
+                self._load_conversation(conversation_id, refresh_current_only=True)
             self.temporal_commitment_changed.emit(commitment)
             self.refresh_history()
             self.refresh_reminders()
@@ -1495,10 +1528,7 @@ class LocalDataService(QObject):
             if snapshot.became_due:
                 self.refresh_reminders()
                 if self._current_conversation_id is not None:
-                    self._load_conversation(
-                        self._current_conversation_id,
-                        source_message_id=None,
-                    )
+                    self._load_conversation(self._current_conversation_id)
             self.temporal_due_scanned.emit(snapshot)
             self.temporal_outstanding_count_changed.emit(snapshot.outstanding_count)
 
@@ -1528,10 +1558,7 @@ class LocalDataService(QObject):
                 self.temporal_commitment_changed.emit(commitment)
             self.refresh_reminders()
             if commitments and self._current_conversation_id is not None:
-                self._load_conversation(
-                    self._current_conversation_id,
-                    source_message_id=None,
-                )
+                self._load_conversation(self._current_conversation_id)
 
         request_id = self.runtime.submit(
             lambda stores: stores.temporal_commitments.mark_surfaced(
@@ -1622,10 +1649,7 @@ class LocalDataService(QObject):
                 self.temporal_commitment_changed.emit(value)
             self.refresh_reminders()
             if self._current_conversation_id is not None:
-                self._load_conversation(
-                    self._current_conversation_id,
-                    source_message_id=None,
-                )
+                self._load_conversation(self._current_conversation_id)
 
         request_id = self.runtime.submit(
             operation,
@@ -2334,6 +2358,7 @@ class LocalDataService(QObject):
                 preparation.vector_future.cancel()
 
     def shutdown(self, wait_ms: int = 5_000) -> bool:
+        self.invalidate_source_context()
         self.stop_prompt_preparations()
         self._working_memory_snapshot = None
         self._turn_provider_metadata.clear()

@@ -679,6 +679,11 @@ class MemoryPage(QWidget):
         self.memory_table.resizeColumnsToContents()
         self.memory_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self._sync_memory_detail()
+        # Populating the table selects the first row with its signals blocked.
+        # Read its provenance even if it is the only record the user can select.
+        selected = self._memories.get(self.current_memory_id or "")
+        if selected and selected["layer"] in {"fact", "reflection", "persona"}:
+            self.layer_memory_selected.emit(selected["layer"], selected["memory_id"])
 
     def set_conflicts(self, conflicts: Iterable[object]) -> None:
         rows = [_conflict_row(conflict) for conflict in conflicts]

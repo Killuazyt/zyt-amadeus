@@ -13,6 +13,9 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 import amadeus_desktop.controller as controller_module
 from amadeus_desktop.chat_models import (
+    AttachmentKind,
+    AttachmentSnapshot,
+    AttachmentSource,
     ChatMessage,
     ChatRequest,
     ConversationState,
@@ -39,6 +42,8 @@ from amadeus_desktop.local_data_service import (
 from amadeus_desktop.paths import AppPaths
 from amadeus_desktop.prompt_context import DefaultPromptContextService
 from amadeus_desktop.settings import DEFAULT_SETTINGS, SettingsRepository
+from amadeus_desktop.storage_models import MessagePage, TemporalCommitmentKind
+from amadeus_desktop.temporal_commitments import TemporalDraftSpec
 
 
 class FakeInstanceGuard(QObject):
@@ -362,6 +367,40 @@ def test_failed_retry_reuses_stable_ids_and_only_increments_attempt(
         _shutdown_controller(controller)
 
 
+def test_source_open_discards_superseded_completions(qapp, monkeypatch) -> None:
+    runtime = SerialDataThread(lambda: None)
+    service = LocalDataService(runtime)
+    callbacks = []
+
+    def defer(_operation, *, priority, on_success, on_failure):
+        callbacks.append((on_success, on_failure))
+        return str(len(callbacks))
+
+    monkeypatch.setattr(runtime, "submit", defer)
+    opened = []
+    failures = []
+    service.source_context_loaded.connect(lambda _snapshot, message_id: opened.append(message_id))
+    service.operation_failed.connect(
+        lambda operation, category: failures.append((operation, category))
+    )
+
+    snapshot = ConversationSnapshot(None, (), (), (), None, True)
+    service.load_source_context("a", "original")
+    service.load_source_context("b", "other")
+    service.load_source_context("a", "original")
+    callbacks[2][0](snapshot)
+    callbacks[1][1]("StorageNotFoundError")
+    callbacks[0][0](snapshot)
+    assert opened == ["original"]
+    assert failures == []
+
+    service.load_source_context("a", "original")
+    service.invalidate_source_context()
+    callbacks[3][0](snapshot)
+    assert opened == ["original"]
+    assert service.current_conversation_id is None
+
+
 def test_background_startup_restores_most_recent_conversation_and_pages_by_40(
     qtbot,
     tmp_path,
@@ -670,47 +709,160 @@ def test_history_search_ignores_stale_first_and_later_pages(qapp, qtbot, tmp_pat
         _shutdown_controller(controller)
 
 
-def test_source_history_link_from_search_survives_recent_list_refresh(qapp, qtbot, tmp_path):
-    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
-
-    def seed_source(stores):
-        source = stores.conversations.create_conversation("来源会话")
-        stores.conversations.save_user_message(
-            source.conversation_id, "turn-source", "message-source", "合成来源"
-        )
-        for index in range(41):
+@pytest.mark.parametrize("origin", ["memory", "reminder"])
+def test_source_preview_pages_without_changing_active_chat(qapp, qtbot, tmp_path, origin):
+    paths = AppPaths.for_current_user(tmp_path)
+    stores = create_local_data_stores(paths.database_file, paths.migration_backup_directory)
+    source_ids = tuple(f"source-{i}" for i in range(91))
+    try:
+        source = stores.conversations.create_conversation("来源", conversation_id="source")
+        for index, message_id in enumerate(source_ids[:-1]):
             stores.conversations.save_user_message(
-                source.conversation_id, f"turn-{index}", f"message-{index}", "后续合成对话"
+                source.conversation_id, f"source-turn-{index}", message_id, "合成上下文"
+            )
+        if origin == "memory":
+            stores.conversations.save_user_message(
+                source.conversation_id, "source-turn", source_ids[-1], "偏好温茶"
+            )
+            stores.memories.create_memory(
+                "preference", "饮品", "偏好温茶", source_message_ids=[source_ids[-1]]
+            )
+        else:
+            stores.temporal_commitments.create_chat_draft(
+                source.conversation_id,
+                "提醒我浇花",
+                TemporalDraftSpec(TemporalCommitmentKind.REMINDER, "浇花"),
+                user_message_id=source_ids[-1],
+                commitment_id="source-reminder",
+            )
+        stores.conversations.save_user_message(
+            source.conversation_id, "later-turn", "later-message", "来源之后的合成消息"
+        )
+        active = stores.conversations.create_conversation("当前聊天", conversation_id="zz-active")
+        for index in range(44):
+            stores.conversations.save_user_message(
+                active.conversation_id, f"active-turn-{index}", f"active-{index}", "合成聊天"
+            )
+    finally:
+        stores.close()
+
+    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
+    try:
+        _wait_ready(qtbot, controller)
+        data = controller.data_service
+        panel = controller.chat_panel
+        page = controller.history_page
+        assert data.current_conversation_id == active.conversation_id
+        panel.input.setPlainText("只属于当前聊天的草稿")
+        attachment = AttachmentSnapshot(
+            attachment_id="draft-file",
+            kind=AttachmentKind.DOCUMENT,
+            source=AttachmentSource.FILE_PICKER,
+            display_name="note.txt",
+            mime_type="text/plain",
+            size_bytes=1,
+            sha256="a" * 64,
+            relative_path="attachments/note.txt",
+        )
+        assert panel.add_draft_attachment(attachment)
+        page.search_edit.setText("无关会话")
+        if origin == "memory":
+            controller.show_memory_settings()
+            source_button = controller.memory_page.open_source_button
+        else:
+            controller.show_reminders_settings("source-reminder")
+            source_button = controller.reminders_page.source_button
+        qtbot.waitUntil(source_button.isEnabled)
+        source_button.click()
+        qtbot.waitUntil(lambda: page.message_ids == source_ids[-40:])
+        assert page.search_query == ""
+        active_cursor = data._next_before_sequence
+        active_messages = panel.message_ids
+        with qtbot.waitSignal(data.history_loaded):
+            data.refresh_history()
+
+        for count in (80, 91):
+            page.load_older_button.click()
+            qtbot.waitUntil(lambda count=count: page.message_ids == source_ids[-count:])
+            assert page.current_conversation_id == source.conversation_id
+            selected = page.message_view.currentItem()
+            assert selected.data(0, Qt.ItemDataRole.UserRole) == source_ids[-1]
+            assert data.current_conversation_id == active.conversation_id
+            assert data._next_before_sequence == active_cursor
+            assert panel.conversation_combo.currentData() == active.conversation_id
+            assert panel.message_ids == active_messages
+            assert panel.input.toPlainText() == "只属于当前聊天的草稿"
+            assert panel.draft_attachments == (attachment,)
+        assert page.load_older_button.isHidden()
+        page.open_source_button.click()
+        qtbot.waitUntil(lambda: panel.conversation_combo.currentData() == source.conversation_id)
+        assert data.current_conversation_id == source.conversation_id
+        assert page.message_ids[-1] == "later-message"
+        assert page.open_source_button.isHidden()
+        assert not page.load_older_button.isHidden()
+        assert not panel.input.toPlainText() and not panel.draft_attachments
+        page.load_older_button.click()
+        qtbot.waitUntil(lambda: len(page.message_ids) == 80)
+        assert page.message_ids[-1] == "later-message"
+        panel.conversation_combo.activated.emit(
+            panel.conversation_combo.findData(active.conversation_id)
+        )
+        qtbot.waitUntil(lambda: panel.conversation_combo.currentData() == active.conversation_id)
+        assert panel.input.toPlainText() == "只属于当前聊天的草稿"
+        assert panel.draft_attachments == (attachment,)
+    finally:
+        _shutdown_controller(controller)
+
+
+def test_source_paging_discards_late_results_and_retries_current_cursor(
+    qapp, qtbot, tmp_path, monkeypatch
+):
+    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
+    requests = []
+
+    def seed(stores):
+        source = stores.conversations.create_conversation("两条来源在同一会话")
+        for index in range(46):
+            stores.conversations.save_user_message(
+                source.conversation_id, f"turn-{index}", f"msg-{index}", "合成原文"
             )
         return source.conversation_id
 
+    def hold(conversation_id, message_id, before_sequence, on_success, on_failure):
+        requests.append((conversation_id, message_id, before_sequence, on_success, on_failure))
+
     try:
         _wait_ready(qtbot, controller)
-        active = controller.data_service.current_conversation_id
-        source_ids = []
-        controller.data_runtime.submit(seed_source, on_success=source_ids.append)
-        qtbot.waitUntil(lambda: bool(source_ids))
+        ids = []
+        controller.data_runtime.submit(seed, on_success=ids.append)
+        qtbot.waitUntil(lambda: len(ids) == 1)
+        data = controller.data_service
         page = controller.history_page
-        page.search_edit.setText("无关会话")
-        controller.data_service.load_source_context(source_ids[0], "message-source")
-        qtbot.waitUntil(lambda: page.message_ids == ("message-source",))
-        assert page.search_query == ""
-        with qtbot.waitSignal(controller.data_service.history_loaded):
-            controller.data_service.refresh_history()
-        controller._on_older_messages_loaded(OlderMessagesSnapshot(active, (), (), None))
-        assert page.current_conversation_id == source_ids[0]
-        assert page.message_ids == ("message-source",)
-        assert controller.chat_panel.conversation_combo.currentData() == active
-        assert controller.data_service.current_conversation_id == active
-        assert page.load_older_button.text() == "打开完整会话"
+        active = data.current_conversation_id
+        monkeypatch.setattr(data, "load_older_source_messages", hold)
+
+        for index, message_id in enumerate(("msg-42", "msg-45"), start=1):
+            data.load_source_context(ids[0], message_id)
+            qtbot.waitUntil(lambda target=message_id: page.message_ids[-1:] == (target,))
+            page.load_older_button.click()
+            page.load_older_button.click()
+            assert len(requests) == index
+            assert requests[-1][:2] == (ids[0], message_id)
+            assert not page.load_older_button.isEnabled()
+
+        old, current = requests
+        old[3](MessagePage((), None))
+        old[4]("StorageNotFoundError")
+        assert page.message_ids[-1] == "msg-45"
+        assert not page.load_older_button.isEnabled()
+        current[4]("StorageError")
+        assert page.load_older_button.isEnabled()
         page.load_older_button.click()
-        qtbot.waitUntil(lambda: controller.data_service.current_conversation_id == source_ids[0])
-        assert controller.chat_panel.conversation_combo.currentData() == source_ids[0]
-        assert page.message_ids == tuple(f"message-{i}" for i in range(1, 41))
-        page.load_older_button.click()
-        qtbot.waitUntil(lambda: len(page.message_ids) == 42)
-        assert page.message_ids[:2] == ("message-source", "message-0")
-        assert page.load_older_button.isHidden()
+        assert len(requests) == 3 and requests[-1][:3] == current[:3]
+        requests[-1][4]("StorageNotFoundError")
+        assert page.message_ids == ()
+        assert page.open_source_button.isHidden()
+        assert data.current_conversation_id == active
     finally:
         _shutdown_controller(controller)
 

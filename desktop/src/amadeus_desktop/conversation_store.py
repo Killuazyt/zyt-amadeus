@@ -650,8 +650,9 @@ class ConversationStore:
         message_id: str,
         *,
         limit: int = 40,
+        before_sequence: int | None = None,
     ) -> MessagePage:
-        """Return a chronological page ending at a provenance target message."""
+        """Read a chronological page at or before a source that still belongs here."""
 
         _validate_limit(limit, maximum=500)
         row = self._database.connection.execute(
@@ -659,10 +660,15 @@ class ConversationStore:
         ).fetchone()
         if row is None or row["conversation_id"] != conversation_id:
             raise StorageNotFoundError("message does not belong to the conversation")
+        source_sequence = int(row["sequence"])
+        if before_sequence is None:
+            before_sequence = source_sequence + 1
+        elif before_sequence > source_sequence:
+            raise StorageValidationError("source history cursor cannot follow the source")
         return self.load_message_page(
             conversation_id,
             limit=limit,
-            before_sequence=int(row["sequence"]) + 1,
+            before_sequence=before_sequence,
         )
 
     def load_messages_after(

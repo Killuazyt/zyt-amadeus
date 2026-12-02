@@ -10,6 +10,7 @@ from amadeus_desktop.storage_models import (
     BackgroundJobStatus,
     StorageConflictError,
     StorageNotFoundError,
+    StorageValidationError,
     StoredAttachment,
     StoredAttachmentKind,
     StoredAttachmentSource,
@@ -290,6 +291,28 @@ def test_pagination_is_stable_and_context_page_contains_source(stores) -> None:
     context = store.load_message_context(conversation.conversation_id, "message-44", limit=40)
     assert context.items[-1].message_id == "message-44"
     assert len(context.items) == 40
+    cursor = context.next_before_sequence
+    assert cursor == context.items[0].sequence
+    earlier = store.load_message_context(
+        conversation.conversation_id, "message-44", before_sequence=cursor
+    )
+    assert [item.message_id for item in earlier.items] == [f"message-{i}" for i in range(5)]
+    assert earlier.next_before_sequence is None
+
+    with pytest.raises(StorageValidationError):
+        store.load_message_context(
+            conversation.conversation_id,
+            "message-44",
+            before_sequence=context.items[-1].sequence + 1,
+        )
+    other = store.create_conversation()
+    with pytest.raises(StorageNotFoundError):
+        store.load_message_context(other.conversation_id, "message-44", before_sequence=cursor)
+    store.delete_conversation(conversation.conversation_id)
+    with pytest.raises(StorageNotFoundError):
+        store.load_message_context(
+            conversation.conversation_id, "message-44", before_sequence=cursor
+        )
 
 
 def test_summary_progress_excludes_empty_stop_and_loads_increment(stores) -> None:

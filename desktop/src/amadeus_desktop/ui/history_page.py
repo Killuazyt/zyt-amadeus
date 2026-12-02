@@ -50,6 +50,7 @@ class HistoryPage(QWidget):
     delete_conversation_requested = Signal(str)
     clear_history_requested = Signal()
     load_older_messages_requested = Signal(str)
+    open_source_conversation_requested = Signal(str)
     export_requested = Signal()
 
     def __init__(self) -> None:
@@ -61,6 +62,7 @@ class HistoryPage(QWidget):
         self._search_revision = 0
         self._conversation_id: str | None = None
         self._message_rows: list[dict[str, str]] = []
+        self._source_page_loading = False
 
         heading = QLabel("聊天历史")
         heading.setObjectName("settingsPageHeading")
@@ -141,10 +143,14 @@ class HistoryPage(QWidget):
         self.current_title_label.setProperty("uiRole", "sectionTitle")
         self.load_older_button = QPushButton("加载更早的 40 条")
         self.load_older_button.setVisible(False)
+        self.open_source_button = QPushButton("打开完整会话")
+        self.open_source_button.setToolTip("切换到来源消息所在的聊天")
+        self.open_source_button.hide()
 
-        message_header = QHBoxLayout()
-        message_header.addWidget(self.current_title_label, 1)
-        message_header.addWidget(self.load_older_button)
+        message_actions = QHBoxLayout()
+        message_actions.addWidget(self.load_older_button)
+        message_actions.addWidget(self.open_source_button)
+        message_actions.addStretch(1)
 
         self.message_view = QTreeWidget()
         self.message_view.setObjectName("historyMessageView")
@@ -155,6 +161,7 @@ class HistoryPage(QWidget):
         self.message_view.setWordWrap(True)
         self.message_view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.message_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.message_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.message_view.setUniformRowHeights(False)
         self.message_view.header().setStretchLastSection(True)
 
@@ -167,7 +174,8 @@ class HistoryPage(QWidget):
         message_column = QWidget()
         message_layout = QVBoxLayout(message_column)
         message_layout.setContentsMargins(0, 0, 0, 0)
-        message_layout.addLayout(message_header)
+        message_layout.addWidget(self.current_title_label)
+        message_layout.addLayout(message_actions)
         message_layout.addWidget(self.message_view, 1)
         message_layout.addWidget(self.message_empty_label)
 
@@ -198,6 +206,7 @@ class HistoryPage(QWidget):
         self.clear_button.clicked.connect(self._request_clear)
         self.export_button.clicked.connect(self.export_requested.emit)
         self.load_older_button.clicked.connect(self._request_older_messages)
+        self.open_source_button.clicked.connect(self._request_open_source_conversation)
         self.conversation_list.currentItemChanged.connect(self._on_conversation_changed)
         self.conversation_list.itemClicked.connect(self._open_search_result)
         open_result = QShortcut(self.conversation_list)
@@ -317,6 +326,8 @@ class HistoryPage(QWidget):
         if active_id != self._conversation_id:
             self._message_rows = []
             self.load_older_button.hide()
+            self.open_source_button.hide()
+            self.set_source_page_loading(False)
             self._conversation_id = active_id
             self._render_messages()
         self.current_title_label.setText(selected_row["title"] if selected_row else "请选择会话")
@@ -380,7 +391,9 @@ class HistoryPage(QWidget):
         """Render one page of messages; prepending is idempotent by stable message ID."""
 
         rows = [_message_row(message) for message in messages]
-        if prepend and conversation_id == self._conversation_id:
+        if prepend:
+            if conversation_id != self._conversation_id:
+                return
             existing_ids = {row["message_id"] for row in self._message_rows}
             rows = [row for row in rows if row["message_id"] not in existing_ids]
             self._message_rows = rows + self._message_rows
@@ -388,10 +401,26 @@ class HistoryPage(QWidget):
             self._conversation_id = conversation_id
             self._message_rows = rows
             self.select_conversation(conversation_id)
-        self.load_older_button.setText("打开完整会话" if source_preview else "加载更早的 40 条")
-        self.load_older_button.setVisible(source_preview or has_older)
-        self._render_messages()
+        self.load_older_button.setVisible(has_older)
+        self.open_source_button.setVisible(source_preview)
+        self.set_source_page_loading(False)
+        self._render_messages(prepended=rows if prepend else None)
+
+    def set_source_page_loading(self, loading: bool) -> None:
+        self._source_page_loading = loading
+        self.load_older_button.setText("正在加载…" if loading else "加载更早的 40 条")
         self._sync_actions()
+
+    def clear_source_preview(self) -> None:
+        """Drop obsolete source content while keeping the conversation list usable."""
+        self._conversation_id = None
+        self._message_rows = []
+        self._highlight_conversation(None)
+        self.current_title_label.setText("请选择会话")
+        self.load_older_button.hide()
+        self.open_source_button.hide()
+        self.set_source_page_loading(False)
+        self._render_messages()
 
     def focus_message(self, message_id: str) -> bool:
         for index in range(self.message_view.topLevelItemCount()):
@@ -420,9 +449,18 @@ class HistoryPage(QWidget):
             self._sync_actions()
             return
         conversation_id = _item_id(current)
+        if not self.open_source_button.isHidden():
+            # A streaming chat can decline a switch. Keep the preview until the
+            # controller confirms which conversation actually opened.
+            self._sync_actions()
+            if conversation_id is not None and conversation_id != self._conversation_id:
+                self.conversation_selected.emit(conversation_id)
+            return
         self._conversation_id = conversation_id
         self._message_rows = []
         self.load_older_button.setVisible(False)
+        self.open_source_button.hide()
+        self.set_source_page_loading(False)
         self.current_title_label.setText(current.toolTip() if current else "请选择会话")
         self._render_messages()
         self._sync_actions()
@@ -459,18 +497,31 @@ class HistoryPage(QWidget):
     @Slot()
     def _request_older_messages(self) -> None:
         if self.current_conversation_id is not None:
+            if not self.open_source_button.isHidden():
+                self.set_source_page_loading(True)
             self.load_older_messages_requested.emit(self.current_conversation_id)
 
-    def _render_messages(self) -> None:
+    @Slot()
+    def _request_open_source_conversation(self) -> None:
+        if self.current_conversation_id is not None:
+            self.open_source_conversation_requested.emit(self.current_conversation_id)
+
+    def _render_messages(self, *, prepended: list[dict[str, str]] | None = None) -> None:
+        anchor = self.message_view.itemAt(0, 0) if prepended else None
+        old_y = self.message_view.visualItemRect(anchor).top() if anchor is not None else 0
         with QSignalBlocker(self.message_view):
-            self.message_view.clear()
-            for row in self._message_rows:
+            if prepended is None:
+                self.message_view.clear()
+            items = []
+            rows = self._message_rows if prepended is None else prepended
+            for row in rows:
                 item = QTreeWidgetItem(
                     [row["role"], row["created_at"], row["status"], row["content"]]
                 )
                 item.setData(0, Qt.ItemDataRole.UserRole, row["message_id"])
                 item.setToolTip(3, row["content"])
-                self.message_view.addTopLevelItem(item)
+                items.append(item)
+            self.message_view.insertTopLevelItems(0, items)
         has_messages = bool(self._message_rows)
         self.message_view.setVisible(has_messages)
         if has_messages:
@@ -482,6 +533,11 @@ class HistoryPage(QWidget):
             self.message_empty_label.show()
         for column in range(3):
             self.message_view.resizeColumnToContents(column)
+        if anchor is not None:
+            self.message_view.doItemsLayout()
+            # Keep the first visible row at the same pixel, including a partially visible row.
+            bar = self.message_view.verticalScrollBar()
+            bar.setValue(bar.value() + self.message_view.visualItemRect(anchor).top() - old_y)
 
     def _sync_actions(self) -> None:
         selected = self.current_conversation_id is not None and self.current_conversation_id == (
@@ -489,7 +545,9 @@ class HistoryPage(QWidget):
         )
         self.rename_button.setEnabled(selected)
         self.delete_button.setEnabled(selected)
-        self.load_older_button.setEnabled(self._conversation_id is not None)
+        self.load_older_button.setEnabled(
+            self._conversation_id is not None and not self._source_page_loading
+        )
         self.clear_button.setEnabled(bool(self._recent_rows) and not self.search_query)
 
 
