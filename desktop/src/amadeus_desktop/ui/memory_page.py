@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -460,7 +462,10 @@ class MemoryPage(QWidget):
         self.status_label.setObjectName("memoryStatus")
         self.status_label.setWordWrap(True)
 
-        layout = QVBoxLayout(self)
+        # Keep the memory inspector's tall form reachable without imposing its
+        # height on sibling pages of the settings window.
+        content = QWidget()
+        layout = QVBoxLayout(content)
         layout.addWidget(heading)
         layout.addWidget(explanation)
         layout.addLayout(enabled_row)
@@ -471,6 +476,14 @@ class MemoryPage(QWidget):
         layout.addWidget(splitter, 1)
         layout.addWidget(failed_group)
         layout.addWidget(self.status_label)
+
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setWidget(content)
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.addWidget(self.scroll_area)
 
         self.enabled_check.toggled.connect(self._on_enabled_toggled)
         self.deep_enabled_check.toggled.connect(self.deep_enabled_changed.emit)

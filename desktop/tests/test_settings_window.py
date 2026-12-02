@@ -93,6 +93,24 @@ def test_escape_hides_without_destroying_embedded_pages(qtbot) -> None:
     assert window.shutdown()
 
 
+def test_tall_memory_form_scrolls_without_resizing_reminders(qtbot) -> None:
+    window = make_window(qtbot)
+    window.resize(900, 650)
+    window.show_and_activate("reminders")
+    qtbot.waitUntil(window.isVisible)
+    assert window.screen().availableGeometry().contains(window.frameGeometry())
+    assert window.height() <= 650
+    original_size = window.size()
+    window.show_page("memory")
+    scroll = window.memory_page.scroll_area
+    qtbot.waitUntil(lambda: scroll.verticalScrollBar().maximum() > 0)
+    scroll.ensureWidgetVisible(window.memory_page.retry_task_button)
+    qtbot.waitUntil(lambda: scroll.verticalScrollBar().value() > 0)
+    window.show_page("reminders")
+    assert window.size() == original_size
+    assert window.close_button.isVisible()
+
+
 def test_shutdown_delegates_to_optional_page_hook(qtbot) -> None:
     class ModelPage(QWidget):
         def __init__(self) -> None:

@@ -12,10 +12,19 @@ P7G provider routing and P7H companion follow-ups have completed acceptance. P7I
 
 The December 2 Windows offscreen regression passed 1,035 tests in 141.35 seconds. Two symlink tests skipped for lack of host privileges and the opt-in real HKCU smoke skipped. The reminder subset passed 49 tests. The management page passed six tests at each simulated scale (100%, 125%, 150%). Ruff, format, compileall and pip check passed. This iteration used local tests and produced no installer.
 
+## P7I native Windows follow-up
+
+On a single display at 125%, the user saw and clicked the synthetic single-reminder banner. Qt emitted one native click and the settings page selected the exact reminder ID. A separate native Qt run created, edited and confirmed a reminder, displayed both saved versions, and exercised tray-unavailable fallback with directed QTest clicks. The fallback bubble hid the reminder body, left focus alone and opened the correct item.
+
+The first native settings capture was 1,808 physical pixels tall on a 1,440-pixel-high screen. Scrolling the memory page independently kept all eleven settings pages reachable. The corrected settings frame measured 1,080 × 790 logical pixels inside a 2,048 × 1,112 work area. The settings and reminder page suites passed all 12 tests. Both changed Python files passed Ruff lint and format checks.
+
+A recording notifier, the production scheduler and a disposable database reproduced the crash window. Killing the process after submission and before its SQLite receipt left the reminder due. On restart the submission count rose from one to two and the receipt count rose from zero to one. A third launch kept both counts unchanged.
+
+Clicking the native aggregate notification opened the outstanding-reminders filter. The two visible IDs matched the two due reminders exactly; the separate draft stayed out of the list. The probe recorded one native click and two durable surfaced records.
+
 ## Next work
 
-1. Complete the targeted P7I Windows desktop check at 125% scaling. Use synthetic reminders to exercise notification clicks, lock/unlock, sleep/resume, fallback bubbles and version history. Record what was actually displayed and whether the intended item opened.
-   Also assess the interruption window between Windows accepting a notification and SQLite recording its receipt. A process crash in this window can cause a repeat after restart.
+1. On a day when the user can interrupt the desktop, exercise real lock/unlock and S3 sleep/resume across reminder deadlines. Compare the scheduled UTC time, visible post-resume notice, selected item or outstanding filter, and durable receipt count. The December 2 host run deferred both scenarios at the user's request.
 2. Real camera capture requires a camera-equipped machine. Live provider checks require separate permission and fake credentials remain the default for automated coverage.
 3. Start P8 only when the user designates a final candidate. Its three-day use, eight-hour stability and physical DPI/mixed-monitor/disconnect checks remain outstanding.
 
