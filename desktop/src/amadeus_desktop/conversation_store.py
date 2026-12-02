@@ -170,17 +170,28 @@ class ConversationStore:
         *,
         include_archived: bool = False,
         limit: int = 200,
+        title_query: str = "",
+        before: tuple[datetime, str] | None = None,
     ) -> tuple[Conversation, ...]:
         _validate_limit(limit, maximum=1_000)
-        status_clause = "" if include_archived else "AND status = 'normal'"
+        predicates = ["profile_id = ?"]
+        parameters: list[str | int] = [profile_id]
+        if not include_archived:
+            predicates.append("status = 'normal'")
+        if title_query:
+            predicates.append("instr(lower(title), lower(?)) > 0")
+            parameters.append(title_query)
+        if before is not None:
+            predicates.append("(last_activity_at, id) < (?, ?)")
+            parameters.extend((encode_utc(before[0]), before[1]))
         rows = self._database.connection.execute(
             f"""
             SELECT * FROM conversations
-            WHERE profile_id = ? {status_clause}
+            WHERE {" AND ".join(predicates)}
             ORDER BY last_activity_at DESC, id DESC
             LIMIT ?
             """,
-            (profile_id, limit),
+            (*parameters, limit),
         ).fetchall()
         return tuple(_conversation_from_row(row) for row in rows)
 

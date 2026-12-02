@@ -148,6 +148,7 @@ from amadeus_desktop.single_instance import SingleInstance
 from amadeus_desktop.speech import MiMoSpeechClient, MiMoSpeechConfig, SpeechToken, VoiceState
 from amadeus_desktop.speech_runtime import SpeechNetworkRuntime
 from amadeus_desktop.storage_models import (
+    Conversation,
     PersonaKnowledgeDraft,
     TemporalCommitment,
     TemporalCommitmentKind,
@@ -716,6 +717,9 @@ class ApplicationController:
         self.pet_page = self.settings_window.pet_page
         self.persona_page = self.settings_window.persona_page
         self.history_page = self.settings_window.history_page
+        self._history_search_request = 0
+        self._history_search_cursor: tuple[datetime, str] | None = None
+        self._history_source_preview: Conversation | None = None
         self.memory_page = self.settings_window.memory_page
         self.reminders_page = self.settings_window.reminders_page
         self.proactive_page = self.settings_window.proactive_page
@@ -1794,6 +1798,8 @@ class ApplicationController:
             except DataManagementError:
                 cleanup_warning = True
             self._staged_restore = None
+        if success:
+            self.chat_panel.discard_conversation_drafts()
         if rollback_uncertain:
             title = "恢复与回滚未完成"
             message = (
@@ -2022,6 +2028,8 @@ class ApplicationController:
                     shutil.rmtree(target)
             except OSError:
                 failures = True
+        if not failures:
+            self.chat_panel.discard_conversation_drafts()
         QMessageBox.information(
             None,
             "本地数据已清除" if not failures else "清除未完全成功",
@@ -2298,6 +2306,7 @@ class ApplicationController:
         self.data_service.conversation_loaded.connect(self._on_persisted_conversation_loaded)
         self.data_service.older_messages_loaded.connect(self._on_older_messages_loaded)
         self.data_service.history_loaded.connect(self._on_history_loaded)
+        self.data_service.history_deleted.connect(self.chat_panel.discard_conversation_drafts)
         self.data_service.memories_loaded.connect(self._on_memories_loaded)
         self.data_service.memories_cleared.connect(self._on_memories_cleared)
         self.data_service.memory_sources_loaded.connect(self.memory_page.set_sources)
@@ -2334,6 +2343,8 @@ class ApplicationController:
         )
         self.chat_panel.temporal_open_requested.connect(self.show_reminders_settings)
         self.history_page.refresh_requested.connect(self.data_service.refresh_history)
+        self.history_page.search_requested.connect(self._search_history_titles)
+        self.history_page.search_more_requested.connect(self._load_more_history_titles)
         self.history_page.conversation_selected.connect(self._request_conversation_switch)
         self.history_page.new_conversation_requested.connect(self._request_new_conversation)
         self.history_page.rename_conversation_requested.connect(
@@ -2464,8 +2475,10 @@ class ApplicationController:
         selected_id = (
             None if snapshot.conversation is None else snapshot.conversation.conversation_id
         )
-        self.history_page.set_conversations(snapshot.conversations, selected_id)
         self.chat_panel.set_conversations(snapshot.conversations, selected_id)
+        if self._history_source_preview is not None:
+            return True
+        self.history_page.set_conversations(snapshot.conversations, selected_id)
         if selected_id is not None:
             self.history_page.set_messages(
                 selected_id,
@@ -2479,16 +2492,69 @@ class ApplicationController:
             self._on_data_operation_failed("conversation", "InvalidConversationSnapshot")
             return
         change_completed = self._pending_conversation_change_matches(snapshot_object)
+        change_kind = self._pending_conversation_change_kind
         if change_completed:
+            self._history_source_preview = None
+            if change_kind in {"create", "clear"}:
+                self.history_page.clear_search()
             self._finish_conversation_change()
         if self._apply_conversation_snapshot(snapshot_object) and change_completed:
             self.chat_panel.set_status("会话已更新。", kind="success")
+            if change_kind == "delete":
+                self._refresh_history_search()
 
-    def _on_history_loaded(self, conversations: object, selected_id: str) -> None:
+    def _on_history_loaded(self, conversations: tuple[Conversation, ...], selected_id: str) -> None:
         current_id = self.data_service.current_conversation_id
         effective_selected_id = selected_id if current_id is None else current_id
-        self.history_page.set_conversations(conversations, effective_selected_id)
         self.chat_panel.set_conversations(conversations, effective_selected_id)
+        preview = self._history_source_preview
+        if preview is None:
+            self.history_page.set_conversations(conversations, effective_selected_id)
+        else:
+            if all(row.conversation_id != preview.conversation_id for row in conversations):
+                conversations = (*conversations, preview)
+            self.history_page.set_conversations(conversations, preview.conversation_id)
+        self._refresh_history_search()
+
+    def _refresh_history_search(self) -> None:
+        if self.history_page.search_query:
+            self._search_history_titles(self.history_page.search_query)
+
+    def _load_more_history_titles(self, query: str) -> None:
+        if self._history_search_cursor is not None:
+            self._search_history_titles(query, before=self._history_search_cursor)
+
+    def _search_history_titles(
+        self, query: str, *, before: tuple[datetime, str] | None = None
+    ) -> None:
+        self._history_search_request += 1
+        request = self._history_search_request
+        revision = self.history_page.search_revision
+        if before is None:
+            self._history_search_cursor = None
+
+        def current() -> bool:
+            return (
+                request == self._history_search_request
+                and revision == self.history_page.search_revision
+            )
+
+        def loaded(rows: tuple[Conversation, ...], has_more: bool) -> None:
+            if current():
+                self._history_search_cursor = (
+                    (rows[-1].last_activity_at, rows[-1].conversation_id)
+                    if rows and has_more
+                    else None
+                )
+                self.history_page.set_search_results(
+                    query, rows, has_more=has_more, append=before is not None
+                )
+
+        def failed(_category: str) -> None:
+            if current():
+                self.history_page.set_search_error(query, append=before is not None)
+
+        self.data_service.search_history_titles(query, loaded, failed, before=before)
 
     def _on_older_messages_loaded(self, snapshot_object: object) -> None:
         if not isinstance(snapshot_object, OlderMessagesSnapshot):
@@ -2500,15 +2566,19 @@ class ApplicationController:
         self.chat_panel.set_message_pagination(
             has_older=snapshot_object.next_before_sequence is not None
         )
-        self.history_page.set_messages(
-            snapshot_object.conversation_id,
-            snapshot_object.messages,
-            prepend=True,
-            has_older=snapshot_object.next_before_sequence is not None,
-        )
+        if self._history_source_preview is None:
+            self.history_page.set_messages(
+                snapshot_object.conversation_id,
+                snapshot_object.messages,
+                prepend=True,
+                has_older=snapshot_object.next_before_sequence is not None,
+            )
 
     def _request_conversation_switch(self, conversation_id: str) -> None:
-        if conversation_id == self.data_service.current_conversation_id:
+        if (
+            conversation_id == self.data_service.current_conversation_id
+            and self._history_source_preview is None
+        ):
             self.chat_panel.set_conversation_switch_pending(False)
             return
         if not self._can_change_conversation():
@@ -2591,7 +2661,9 @@ class ApplicationController:
             self._execute_clear_history()
 
     def _request_older_history_messages(self, conversation_id: str) -> None:
-        if conversation_id == self.data_service.current_conversation_id:
+        if self._history_source_preview is not None:
+            self._request_conversation_switch(conversation_id)
+        elif conversation_id == self.data_service.current_conversation_id:
             self.data_service.load_older_messages()
 
     def _start_conversation_change(self, kind: str, target: str | None = None) -> None:
@@ -2882,12 +2954,15 @@ class ApplicationController:
             if snapshot_object.conversation is None
             else snapshot_object.conversation.conversation_id
         )
+        self.history_page.clear_search()
+        self._history_source_preview = snapshot_object.conversation
         self.settings_window.show_and_activate("history")
         self.history_page.set_conversations(snapshot_object.conversations, conversation_id)
         self.history_page.set_messages(
             conversation_id,
             snapshot_object.messages,
             has_older=snapshot_object.next_before_sequence is not None,
+            source_preview=True,
         )
         self.history_page.focus_message(message_id)
 

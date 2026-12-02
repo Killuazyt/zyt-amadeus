@@ -627,6 +627,94 @@ def test_slow_database_operation_keeps_qt_heartbeat_responsive(
         _shutdown_controller(controller)
 
 
+def test_history_search_ignores_stale_first_and_later_pages(qapp, qtbot, tmp_path, monkeypatch):
+    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
+    calls = []
+
+    def capture(query, success, failure, *, before):
+        calls.append((query, before, success, failure))
+
+    try:
+        _wait_ready(qtbot, controller)
+        monkeypatch.setattr(controller.data_service, "search_history_titles", capture)
+        page = controller.history_page
+        active = controller.data_service.current_conversation_id
+        rows = []
+        controller.data_runtime.submit(
+            lambda stores: stores.conversations.get_conversation(active),
+            on_success=rows.append,
+        )
+        qtbot.waitUntil(lambda: len(rows) == 1)
+        row = rows[0]
+        page.search_edit.setText(row.title)
+        qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+        calls[-1][2]((row,), True)
+        page.search_more_requested.emit(row.title)
+        assert calls[-1][1] == (row.last_activity_at, active)
+        stale_next_page = calls[-1]
+
+        page.search_edit.setText("筛选甲")
+        qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+        stale_first_page = calls[-1]
+        page.search_edit.setText(row.title)
+        qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+        calls[-1][2]((row,), False)
+        stale_first_page[3]("SyntheticFailure")
+        stale_next_page[3]("SyntheticFailure")
+        stale_next_page[2]((row,), True)
+        assert page.search_notice.text() == "找到 1 个会话"
+        assert page.conversation_list.count() == 1
+        assert controller.data_service.current_conversation_id == active
+        assert controller.chat_panel.conversation_combo.currentData() == active
+    finally:
+        _shutdown_controller(controller)
+
+
+def test_source_history_link_from_search_survives_recent_list_refresh(qapp, qtbot, tmp_path):
+    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
+
+    def seed_source(stores):
+        source = stores.conversations.create_conversation("来源会话")
+        stores.conversations.save_user_message(
+            source.conversation_id, "turn-source", "message-source", "合成来源"
+        )
+        for index in range(41):
+            stores.conversations.save_user_message(
+                source.conversation_id, f"turn-{index}", f"message-{index}", "后续合成对话"
+            )
+        return source.conversation_id
+
+    try:
+        _wait_ready(qtbot, controller)
+        active = controller.data_service.current_conversation_id
+        source_ids = []
+        controller.data_runtime.submit(seed_source, on_success=source_ids.append)
+        qtbot.waitUntil(lambda: bool(source_ids))
+        page = controller.history_page
+        page.search_edit.setText("无关会话")
+        controller.data_service.load_source_context(source_ids[0], "message-source")
+        qtbot.waitUntil(lambda: page.message_ids == ("message-source",))
+        assert page.search_query == ""
+        with qtbot.waitSignal(controller.data_service.history_loaded):
+            controller.data_service.refresh_history()
+        controller._on_older_messages_loaded(OlderMessagesSnapshot(active, (), (), None))
+        assert page.current_conversation_id == source_ids[0]
+        assert page.message_ids == ("message-source",)
+        assert controller.chat_panel.conversation_combo.currentData() == active
+        assert controller.data_service.current_conversation_id == active
+        assert page.load_older_button.text() == "打开完整会话"
+        page.load_older_button.click()
+        qtbot.waitUntil(lambda: controller.data_service.current_conversation_id == source_ids[0])
+        assert controller.chat_panel.conversation_combo.currentData() == source_ids[0]
+        assert page.message_ids == tuple(f"message-{i}" for i in range(1, 41))
+        page.load_older_button.click()
+        qtbot.waitUntil(lambda: len(page.message_ids) == 42)
+        assert page.message_ids[:2] == ("message-source", "message-0")
+        assert page.load_older_button.isHidden()
+    finally:
+        _shutdown_controller(controller)
+
+
 def test_data_initialization_failure_is_visible_and_never_calls_provider(
     qapp,
     qtbot,

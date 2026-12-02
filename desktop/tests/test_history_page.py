@@ -144,3 +144,139 @@ def test_delete_and_clear_delegate_confirmation_to_controller(qtbot) -> None:
 
     assert deleted == ["c1"]
     assert cleared == [True]
+
+
+def test_search_keeps_the_open_conversation_until_a_result_is_activated(qtbot) -> None:
+    page = make_page(qtbot)
+    page.show()
+    recent = {"id": "recent", "title": "最近会话"}
+    older = {"id": "old", "title": "一年前的菜谱"}
+    page.set_conversations([recent])
+    page.set_messages("recent", [{"id": "m1", "content": "最近的消息"}])
+    selected = []
+    page.conversation_selected.connect(selected.append)
+    with qtbot.waitSignal(page.search_requested) as request:
+        page.search_edit.setText("菜谱")
+    assert request.args == ["菜谱"]
+    page.set_search_results("菜谱", [older], has_more=True)
+    assert "已显示 1 个匹配" in page.search_notice.text()
+    assert page.search_more_button.isVisible()
+    assert page.current_conversation_id == "recent"
+    assert page.message_ids == ("m1",)
+    assert page.conversation_list.currentRow() == -1
+    page.conversation_list.setCurrentRow(0)
+    assert not selected
+    assert not page.delete_button.isEnabled()
+    assert not page.clear_button.isEnabled()
+
+    page.conversation_list.setFocus()
+    qtbot.waitUntil(page.conversation_list.hasFocus)
+    qtbot.keyClick(page.conversation_list, Qt.Key.Key_Return)
+    assert selected == ["old"]
+    assert page.current_conversation_id == "recent"
+    page.set_conversations([recent, older], "old")
+    page.set_messages("old", [{"id": "m2", "content": "较早的消息"}])
+    assert page.conversation_list.count() == 1
+    assert page.delete_button.isEnabled()
+    assert page.current_title_label.text() == "一年前的菜谱"
+    page.clear_search()
+    assert page.conversation_list.currentRow() == 1
+    assert page.message_ids == ("m2",)
+    assert page.clear_button.isEnabled()
+    assert selected == ["old"]
+
+
+def test_search_drops_late_rows_and_errors_after_edits_or_clear(qtbot) -> None:
+    page = make_page(qtbot)
+    page.set_conversations([{"id": "current", "title": "当前会话"}])
+    first = {"id": "old", "title": "旧会话"}
+    requests = []
+    page.search_requested.connect(requests.append)
+    page.search_edit.setText("旧")
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    revision = page.search_revision
+    page.search_edit.setText("无匹配")
+    page.set_search_results("旧", [first])
+    page.set_search_error("旧")
+    assert page.conversation_list.count() == 0
+    assert "正在查找" in page.search_notice.text()
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    page.set_search_results("无匹配", [])
+    assert "没有匹配" in page.search_notice.text()
+    page.set_search_error("无匹配")
+    assert "回车重试" in page.search_notice.text()
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    assert requests == ["旧", "无匹配", "无匹配"]
+    page.clear_search()
+    page.search_edit.setText("旧")
+    assert page.search_revision > revision
+    page.set_search_results("旧", [first])
+    assert page.conversation_list.count() == 0
+    page.clear_search()
+    page.set_search_results("无匹配", [])
+    assert page.search_notice.isHidden()
+    assert page.conversation_list.count() == 1
+    assert page.current_conversation_id == "current"
+
+
+def test_find_shortcut_and_result_click_open_only_the_clicked_id(qtbot) -> None:
+    page = make_page(qtbot)
+    page.show()
+    page.set_conversations([{"id": "active", "title": "今天"}])
+    page.refresh_button.setFocus()
+    qtbot.waitUntil(page.refresh_button.hasFocus)
+    qtbot.keyClick(page.refresh_button, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+    assert page.search_edit.hasFocus()
+    page.search_edit.setText("旅行")
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    results = [{"id": "same1", "title": "旅行"}, {"id": "same2", "title": "旅行"}]
+    page.set_search_results("旅行", results)
+    selected = []
+    page.conversation_selected.connect(selected.append)
+    second = page.conversation_list.visualItemRect(page.conversation_list.item(1)).center()
+    qtbot.mouseClick(page.conversation_list.viewport(), Qt.MouseButton.LeftButton, pos=second)
+    assert selected == ["same2"]
+    assert page.current_conversation_id == "active"
+
+
+def test_paging_keeps_scroll_and_selection_across_retries_and_drops_stale_append(qtbot) -> None:
+    page = make_page(qtbot)
+    page.resize(680, 460)
+    page.show()
+    page.set_conversations([{"id": "active", "title": "当前会话"}])
+    page.search_edit.setText("新对话")
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    rows = [{"id": f"same{i}", "title": "新对话"} for i in range(61)]
+    page.set_search_results("新对话", rows[:40], has_more=True)
+    page.conversation_list.setCurrentRow(25)
+    scroll = page.conversation_list.verticalScrollBar()
+    qtbot.waitUntil(lambda: scroll.maximum() > 5)
+    scroll.setValue(10)
+    position = scroll.value()
+    selected_item = page.conversation_list.currentItem()
+    requested = []
+    page.search_more_requested.connect(requested.append)
+    page.search_more_button.setFocus()
+    qtbot.waitUntil(page.search_more_button.hasFocus)
+    qtbot.keyClick(page.search_more_button, Qt.Key.Key_Space)
+    page.search_more_button.click()
+    assert requested == ["新对话"]
+    assert not page.search_more_button.isEnabled()
+    page.set_search_error("新对话", append=True)
+    assert page.conversation_list.count() == 40
+    page.search_more_button.click()
+    assert requested == ["新对话", "新对话"]
+    page.set_search_results("新对话", rows[39:60], has_more=True, append=True)
+    assert page.conversation_list.count() == 60
+    assert page.conversation_list.currentItem() is selected_item
+    assert scroll.value() == position
+    page.search_more_button.click()
+    page.set_search_results("新对话", rows[60:], append=True)
+    assert page.conversation_list.count() == 61
+    assert page.search_more_button.isHidden()
+    page.search_edit.setText("新词")
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    page.set_search_results("新对话", rows[60:], append=True)
+    page.set_search_error("新对话", append=True)
+    assert page.search_more_button.isHidden()
+    assert page.conversation_list.count() == 0

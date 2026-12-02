@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -20,6 +22,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from amadeus_desktop.ui.conversation_time import conversation_time
 
 _MISSING = object()
 _ROLE_LABELS = {"user": "你", "assistant": "Amadeus", "system": "系统"}
@@ -38,6 +42,8 @@ class HistoryPage(QWidget):
     """Inspect and manage conversations without depending on a storage implementation."""
 
     refresh_requested = Signal()
+    search_requested = Signal(str)
+    search_more_requested = Signal(str)
     conversation_selected = Signal(str)
     new_conversation_requested = Signal()
     rename_conversation_requested = Signal(str, str)
@@ -49,7 +55,10 @@ class HistoryPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("historyPage")
-        self._conversation_titles: dict[str, str] = {}
+        self._recent_rows: list[dict[str, str]] = []
+        self._listed_conversation_ids: set[str] = set()
+        self._requested_query = ""
+        self._search_revision = 0
         self._conversation_id: str | None = None
         self._message_rows: list[dict[str, str]] = []
 
@@ -91,6 +100,28 @@ class HistoryPage(QWidget):
         self.conversation_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.conversation_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.conversation_list.setMinimumWidth(148)
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("historyTitleSearch")
+        self.search_edit.setPlaceholderText("按会话名称搜索")
+        self.search_edit.setAccessibleName("按会话名称搜索")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_notice = QLabel()
+        self.search_notice.setWordWrap(True)
+        self.search_notice.setProperty("uiRole", "description")
+        self.search_notice.hide()
+        self.search_more_button = QPushButton("加载更多匹配会话")
+        self.search_more_button.setObjectName("historySearchMore")
+        self.search_more_button.hide()
+        self.search_more_button.clicked.connect(self._request_more_results)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._submit_search)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        self.search_edit.returnPressed.connect(self._submit_search)
+        find = QShortcut(QKeySequence.StandardKey.Find, self)
+        find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        find.activated.connect(self._focus_search)
 
         conversation_column = QWidget()
         conversation_layout = QVBoxLayout(conversation_column)
@@ -98,7 +129,10 @@ class HistoryPage(QWidget):
         list_heading = QLabel("会话")
         list_heading.setProperty("uiRole", "sectionTitle")
         conversation_layout.addWidget(list_heading)
+        conversation_layout.addWidget(self.search_edit)
+        conversation_layout.addWidget(self.search_notice)
         conversation_layout.addWidget(self.conversation_list, 1)
+        conversation_layout.addWidget(self.search_more_button)
 
         self.current_title_label = QLabel("请选择会话")
         self.current_title_label.setObjectName("historyConversationTitle")
@@ -165,6 +199,13 @@ class HistoryPage(QWidget):
         self.export_button.clicked.connect(self.export_requested.emit)
         self.load_older_button.clicked.connect(self._request_older_messages)
         self.conversation_list.currentItemChanged.connect(self._on_conversation_changed)
+        self.conversation_list.itemClicked.connect(self._open_search_result)
+        open_result = QShortcut(self.conversation_list)
+        open_result.setKeys([QKeySequence(Qt.Key.Key_Return), QKeySequence(Qt.Key.Key_Enter)])
+        open_result.setContext(Qt.ShortcutContext.WidgetShortcut)
+        open_result.activated.connect(
+            lambda: self._open_search_result(self.conversation_list.currentItem())
+        )
         self._sync_actions()
         self._render_messages()
 
@@ -176,6 +217,89 @@ class HistoryPage(QWidget):
     def message_ids(self) -> tuple[str, ...]:
         return tuple(row["message_id"] for row in self._message_rows)
 
+    @property
+    def search_query(self) -> str:
+        return self.search_edit.text().strip()
+
+    @property
+    def search_revision(self) -> int:
+        return self._search_revision
+
+    def clear_search(self) -> None:
+        self.search_edit.clear()
+
+    def _focus_search(self) -> None:
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def _on_search_changed(self) -> None:
+        self._search_timer.stop()
+        self._search_revision += 1
+        self._requested_query = ""
+        searching = bool(self.search_query)
+        self.search_notice.setVisible(searching)
+        self.search_more_button.hide()
+        if searching:
+            self._show_rows([])
+            self.search_notice.setText("正在查找会话…")
+            self._search_timer.start()
+        else:
+            self._show_rows(self._recent_rows)
+        self._sync_actions()
+
+    def _submit_search(self) -> None:
+        self._search_timer.stop()
+        if self.search_query:
+            self._requested_query = self.search_query
+            self.search_more_button.hide()
+            self.search_requested.emit(self.search_query)
+
+    def _request_more_results(self) -> None:
+        if self.search_query and self.search_more_button.isEnabled():
+            self.search_more_button.setEnabled(False)
+            self.search_notice.setText("正在加载更多会话…")
+            self.search_more_requested.emit(self.search_query)
+
+    def set_search_results(
+        self,
+        query: str,
+        conversations: Iterable[object],
+        has_more: bool = False,
+        *,
+        append: bool = False,
+    ) -> None:
+        if not query or self.search_query != query or self._requested_query != query:
+            return
+        rows = [_conversation_row(conversation) for conversation in conversations]
+        self._show_rows(rows, append=append)
+        count = self.conversation_list.count()
+        self.search_more_button.setVisible(has_more)
+        self.search_more_button.setEnabled(has_more)
+        if has_more:
+            self.search_notice.setText(f"已显示 {count} 个匹配会话")
+        elif count:
+            self.search_notice.setText(f"找到 {count} 个会话")
+        else:
+            self.search_notice.setText("没有匹配的会话，可更换关键词。")
+        self._sync_actions()
+
+    def set_search_error(self, query: str, *, append: bool = False) -> None:
+        if query and query == self.search_query == self._requested_query:
+            if append:
+                self.search_notice.setText("加载失败，可再次点击加载更多。")
+                self.search_more_button.show()
+                self.search_more_button.setEnabled(True)
+            else:
+                self._show_rows([])
+                self.search_notice.setText("搜索失败，按回车重试。")
+                self.search_more_button.hide()
+            self._sync_actions()
+
+    def _open_search_result(self, item: QListWidgetItem | None) -> None:
+        conversation_id = _item_id(item)
+        if self.search_query and conversation_id:
+            self.conversation_selected.emit(conversation_id)
+
     def set_conversations(
         self,
         conversations: Iterable[object],
@@ -185,31 +309,46 @@ class HistoryPage(QWidget):
 
         previous_id = selected_id or self.current_conversation_id
         rows = [_conversation_row(conversation) for conversation in conversations]
-        self._conversation_titles = {row["conversation_id"]: row["title"] for row in rows}
+        self._recent_rows = rows
+        selected_row = next((row for row in rows if row["conversation_id"] == previous_id), None)
+        if selected_row is None and rows:
+            selected_row = rows[0]
+        active_id = selected_row["conversation_id"] if selected_row else None
+        if active_id != self._conversation_id:
+            self._message_rows = []
+            self.load_older_button.hide()
+            self._conversation_id = active_id
+            self._render_messages()
+        self.current_title_label.setText(selected_row["title"] if selected_row else "请选择会话")
+        if not self.search_query:
+            self._show_rows(rows)
+        else:
+            self._highlight_conversation(active_id)
+        self._sync_actions()
+
+    def _show_rows(self, rows: list[dict[str, str]], *, append: bool = False) -> None:
         with QSignalBlocker(self.conversation_list):
-            self.conversation_list.clear()
-            selected_item: QListWidgetItem | None = None
+            if not append:
+                self.conversation_list.clear()
+                self._listed_conversation_ids.clear()
             for row in rows:
+                if row["conversation_id"] in self._listed_conversation_ids:
+                    continue
+                self._listed_conversation_ids.add(row["conversation_id"])
                 item = QListWidgetItem(_conversation_item_text(row))
                 item.setData(Qt.ItemDataRole.UserRole, row["conversation_id"])
                 item.setToolTip(row["title"])
                 self.conversation_list.addItem(item)
-                if row["conversation_id"] == previous_id:
-                    selected_item = item
-            if selected_item is not None:
-                self.conversation_list.setCurrentItem(selected_item)
-            elif self.conversation_list.count():
-                self.conversation_list.setCurrentRow(0)
+                if not append and row["conversation_id"] == self._conversation_id:
+                    self.conversation_list.setCurrentItem(item)
 
-        selected = self.conversation_list.currentItem()
-        self._conversation_id = _item_id(selected)
-        self.current_title_label.setText(
-            self._conversation_titles.get(self._conversation_id or "", "请选择会话")
-        )
-        if not rows:
-            self._message_rows = []
-            self._render_messages()
-        self._sync_actions()
+    def _highlight_conversation(self, conversation_id: str | None) -> None:
+        with QSignalBlocker(self.conversation_list):
+            for index in range(self.conversation_list.count()):
+                if _item_id(self.conversation_list.item(index)) == conversation_id:
+                    self.conversation_list.setCurrentRow(index)
+                    return
+            self.conversation_list.setCurrentRow(-1)
 
     def select_conversation(self, conversation_id: str, *, emit: bool = False) -> bool:
         for index in range(self.conversation_list.count()):
@@ -218,13 +357,13 @@ class HistoryPage(QWidget):
                 continue
             if emit:
                 self.conversation_list.setCurrentItem(item)
+                if self.search_query:
+                    self._open_search_result(item)
             else:
                 with QSignalBlocker(self.conversation_list):
                     self.conversation_list.setCurrentItem(item)
                 self._conversation_id = conversation_id
-                self.current_title_label.setText(
-                    self._conversation_titles.get(conversation_id, "请选择会话")
-                )
+                self.current_title_label.setText(item.toolTip())
                 self._sync_actions()
             return True
         return False
@@ -236,6 +375,7 @@ class HistoryPage(QWidget):
         *,
         prepend: bool = False,
         has_older: bool = False,
+        source_preview: bool = False,
     ) -> None:
         """Render one page of messages; prepending is idempotent by stable message ID."""
 
@@ -248,7 +388,8 @@ class HistoryPage(QWidget):
             self._conversation_id = conversation_id
             self._message_rows = rows
             self.select_conversation(conversation_id)
-        self.load_older_button.setVisible(has_older)
+        self.load_older_button.setText("打开完整会话" if source_preview else "加载更早的 40 条")
+        self.load_older_button.setVisible(source_preview or has_older)
         self._render_messages()
         self._sync_actions()
 
@@ -275,13 +416,14 @@ class HistoryPage(QWidget):
         previous: QListWidgetItem | None,
     ) -> None:
         del previous
+        if self.search_query:
+            self._sync_actions()
+            return
         conversation_id = _item_id(current)
         self._conversation_id = conversation_id
         self._message_rows = []
         self.load_older_button.setVisible(False)
-        self.current_title_label.setText(
-            self._conversation_titles.get(conversation_id or "", "请选择会话")
-        )
+        self.current_title_label.setText(current.toolTip() if current else "请选择会话")
         self._render_messages()
         self._sync_actions()
         if conversation_id is not None:
@@ -292,7 +434,7 @@ class HistoryPage(QWidget):
         conversation_id = self.current_conversation_id
         if conversation_id is None:
             return
-        current_title = self._conversation_titles.get(conversation_id, "")
+        current_title = self.current_title_label.text()
         title, accepted = QInputDialog.getText(
             self,
             "重命名会话",
@@ -342,17 +484,19 @@ class HistoryPage(QWidget):
             self.message_view.resizeColumnToContents(column)
 
     def _sync_actions(self) -> None:
-        selected = self.current_conversation_id is not None
+        selected = self.current_conversation_id is not None and self.current_conversation_id == (
+            _item_id(self.conversation_list.currentItem())
+        )
         self.rename_button.setEnabled(selected)
         self.delete_button.setEnabled(selected)
-        self.load_older_button.setEnabled(selected)
-        self.clear_button.setEnabled(self.conversation_list.count() > 0)
+        self.load_older_button.setEnabled(self._conversation_id is not None)
+        self.clear_button.setEnabled(bool(self._recent_rows) and not self.search_query)
 
 
 def _conversation_row(value: object) -> dict[str, str]:
     conversation_id = str(_member(value, "conversation_id", "id"))
     title = str(_member(value, "title", "name", default="未命名会话")).strip()
-    updated_at = _display_value(
+    updated_at = conversation_time(
         _member(value, "last_activity_at", "updated_at", "created_at", default="")
     )
     count = _member(value, "message_count", "count", default="")
@@ -379,7 +523,7 @@ def _message_row(value: object) -> dict[str, str]:
     return {
         "message_id": str(_member(value, "message_id", "id")),
         "role": _ROLE_LABELS.get(role, role or "未知"),
-        "created_at": _display_value(_member(value, "created_at", "timestamp", default="")),
+        "created_at": conversation_time(_member(value, "created_at", "timestamp", default="")),
         "status": _STATUS_LABELS.get(status_key, status_key),
         "content": str(_member(value, "content", "text", default="")),
     }
@@ -390,18 +534,6 @@ def _item_id(item: QListWidgetItem | None) -> str | None:
         return None
     value = item.data(Qt.ItemDataRole.UserRole)
     return None if value is None else str(value)
-
-
-def _display_value(value: object) -> str:
-    if value is None:
-        return ""
-    isoformat = getattr(value, "isoformat", None)
-    if callable(isoformat):
-        try:
-            return str(isoformat(sep=" ", timespec="seconds"))
-        except TypeError:
-            return str(isoformat())
-    return str(value)
 
 
 def _enum_text(value: object) -> str:

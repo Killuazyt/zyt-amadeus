@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import threading
 import time
 from copy import deepcopy
@@ -21,6 +22,7 @@ from amadeus_desktop.chat_provider import (
 )
 from amadeus_desktop.controller import ApplicationController
 from amadeus_desktop.credential_store import CredentialStoreError, InMemoryCredentialStore
+from amadeus_desktop.local_data_service import create_local_data_stores
 from amadeus_desktop.paths import AppPaths
 from amadeus_desktop.provider_config import ProviderConfig, ProviderPreset
 from amadeus_desktop.provider_profiles import migrate_legacy_provider_settings
@@ -341,6 +343,70 @@ def test_unconfigured_controller_creates_local_reminder_without_provider(
         assert not controller._chat_available
         assert created[0].status.value == "draft"
         assert "确认前不会触发" in controller.chat_panel.status_label.text()
+    finally:
+        controller.request_exit()
+
+
+def test_find_older_conversation_and_send_to_its_original_id(qapp, qtbot, tmp_path) -> None:
+    paths = AppPaths.for_current_user(tmp_path)
+    stores = create_local_data_stores(paths.database_file, paths.migration_backup_directory)
+    try:
+        older = stores.conversations.create_conversation(
+            "合成会话：风向记录", conversation_id="c000"
+        )
+        for index in range(201):
+            stores.conversations.create_conversation(
+                "合成会话：风向记录", conversation_id=f"c{index + 1:03}"
+            )
+    finally:
+        stores.close()
+
+    provider = ScriptedChatProvider(chunks=("合成回复",), first_delay_ms=0)
+    controller = make_controller(qapp, tmp_path, tray_available=False, chat_provider=provider)
+    panel = controller.chat_panel
+    page = controller.history_page
+    text = "继续整理合成数据"
+    try:
+        qtbot.waitUntil(lambda: controller._data_initialized, timeout=5_000)
+        current = controller.data_service.current_conversation_id
+        assert current and panel.conversation_combo.findData(older.conversation_id) < 0
+        panel.input.setPlainText("当前会话的未发送草稿")
+        controller.show_history_settings()
+        page.search_edit.setText("风向")
+        qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: page.search_more_button.isVisible())
+        for expected_count in (200, 202):
+            page.search_more_button.click()
+            qtbot.waitUntil(lambda count=expected_count: page.conversation_list.count() == count)
+        assert controller.data_service.current_conversation_id == current
+        assert panel.input.toPlainText() == "当前会话的未发送草稿"
+
+        item = page.conversation_list.item(201)
+        assert item.data(Qt.ItemDataRole.UserRole) == older.conversation_id
+        page.conversation_list.scrollToItem(item)
+        qtbot.mouseClick(
+            page.conversation_list.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=page.conversation_list.visualItemRect(item).center(),
+        )
+        qtbot.waitUntil(lambda: panel.conversation_combo.currentData() == older.conversation_id)
+        assert controller.data_service.current_conversation_id == older.conversation_id
+        assert not panel.input.toPlainText()
+        controller.show_chat()
+        panel.input.setPlainText(text)
+        panel.action_button.click()
+        qtbot.waitUntil(lambda: provider.call_count == 1, timeout=5_000)
+        qtbot.waitUntil(lambda: panel.conversation_combo.isEnabled(), timeout=5_000)
+        with sqlite3.connect(paths.database_file) as db:
+            rows = db.execute(
+                "SELECT conversation_id FROM messages WHERE role = 'user' AND content = ?", (text,)
+            ).fetchall()
+        assert rows == [(older.conversation_id,)]
+        recent_index = panel.conversation_combo.findData(current)
+        assert recent_index >= 0
+        panel.conversation_combo.activated.emit(recent_index)
+        qtbot.waitUntil(lambda: panel.conversation_combo.currentData() == current)
+        assert panel.input.toPlainText() == "当前会话的未发送草稿"
     finally:
         controller.request_exit()
 

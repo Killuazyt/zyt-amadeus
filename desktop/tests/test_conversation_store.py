@@ -85,6 +85,30 @@ def test_conversation_delete_scrubs_message_body_from_database_and_wal(tmp_path)
     assert all(encoded not in path.read_bytes() for path in sqlite_files if path.exists())
 
 
+def test_title_search_pages_duplicate_literal_names_in_stable_order(stores) -> None:
+    database, _, _ = stores
+    now = datetime(2026, 2, 3, tzinfo=UTC)
+    store = ConversationStore(database, clock=lambda: now)
+    for identifier in ["a", "b", "c", "d", "e"]:
+        store.create_conversation("周末 100%_OFF", conversation_id=identifier)
+    store.create_conversation("周末 1000-OFF", conversation_id="other")
+    archived = store.create_conversation("周末 100%_OFF")
+    store.set_conversation_archived(archived.conversation_id, True)
+    profile = store.create_profile("另一用户")
+    store.create_conversation("周末 100%_OFF", profile_id=profile.profile_id)
+
+    before = None
+    seen: list[str] = []
+    for expected_page in (["e", "d"], ["c", "b"], ["a"], []):
+        page = store.list_conversations(title_query="100%_off", before=before, limit=2)
+        assert [row.conversation_id for row in page] == expected_page
+        seen.extend(expected_page)
+        if page:
+            before = (page[-1].last_activity_at, page[-1].conversation_id)
+    assert len(set(seen)) == 5
+    assert not store.list_conversations(title_query="' OR 1=1 --")
+
+
 def test_user_commit_checkpoint_terminal_and_retry_reuse_stable_ids(stores) -> None:
     _database, store, _jobs = stores
     conversation = store.create_conversation()

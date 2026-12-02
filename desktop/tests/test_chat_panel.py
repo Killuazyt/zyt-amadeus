@@ -8,6 +8,7 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QImage, QTextOption
 from PySide6.QtWidgets import QWidget
 
+from amadeus_desktop.chat_models import AttachmentKind, AttachmentSnapshot, AttachmentSource
 from amadeus_desktop.focus_mode import FOCUS_STATUS_TEXT
 from amadeus_desktop.ui.chat_panel import ChatPanel
 
@@ -435,6 +436,82 @@ def test_incremental_updates_follow_tail_only_when_user_is_near_bottom(panel, qt
     assert scroll_bar.value() == scroll_bar.maximum()
 
 
+def test_jump_to_latest_resumes_following_and_respects_subsequent_scroll(panel, qtbot) -> None:
+    panel.resize_for_work_area(QRect(0, 0, 312, 458))
+    panel.show()
+    assert panel.latest_button.isHidden()
+    panel.append_message("reply", "assistant", "一行消息\n" * 50)
+    bar = panel.scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 100 and bar.value() == bar.maximum())
+    assert panel.latest_button.isHidden()
+
+    panel.update_message("reply", text="继续回复\n" * 70)
+    bar.setValue(10)
+    qtbot.waitUntil(panel.latest_button.isVisible)
+    qtbot.wait(20)
+    assert bar.value() == 10
+    assert panel.input.isVisible() and panel.privacy_button.isVisible()
+    qtbot.mouseClick(panel.latest_button, Qt.MouseButton.LeftButton)
+    panel.update_message("reply", text="最后一段\n" * 100)
+    qtbot.waitUntil(lambda: bar.value() == bar.maximum() and panel.latest_button.isHidden())
+
+
+def test_switching_discards_pending_prepend_scroll(panel, qtbot) -> None:
+    panel.show()
+    panel.append_message("old", "assistant", "原会话\n" * 100)
+    bar = panel.scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 100)
+    bar.setValue(12)
+    panel.prepend_messages([{"id": "older", "role": "user", "content": "历史\n" * 40}])
+    panel.clear_messages()
+    assert panel.latest_button.isHidden()
+    panel.append_message("new", "assistant", "新会话\n" * 80)
+    qtbot.waitUntil(lambda: bar.maximum() > 100 and bar.value() == bar.maximum())
+    assert panel.latest_button.isHidden()
+
+
+def test_text_and_attachment_drafts_survive_recent_list_refresh_until_deleted(panel) -> None:
+    old = {"id": "old", "title": "较早的会话"}
+    recent = {"id": "recent", "title": "最近的会话"}
+    attachment = AttachmentSnapshot(
+        attachment_id="old-file",
+        kind=AttachmentKind.DOCUMENT,
+        source=AttachmentSource.FILE_PICKER,
+        display_name="note.txt",
+        mime_type="text/plain",
+        size_bytes=1,
+        sha256="a" * 64,
+        relative_path="attachments/note.txt",
+    )
+    panel.set_conversations([old, recent], "old")
+    panel.input.setPlainText("未发送的草稿")
+    panel.add_draft_attachment(attachment)
+    panel.set_conversations([recent], "recent")
+    assert panel.input.toPlainText() == ""
+    assert panel.draft_attachments == ()
+    assert panel.draft_attachment_paths() == (attachment.relative_path,)
+    assert not panel.draft_attachment_paths(excluding_conversation_ids=("old",))
+    panel.input.setPlainText("另一段草稿")
+    panel.set_conversations([recent, old], "old")
+    assert panel.input.toPlainText() == "未发送的草稿"
+    assert panel.draft_attachments == (attachment,)
+    panel.input.clear()
+    panel.set_conversations([])
+    assert not panel.action_button.isEnabled()
+    panel.set_conversations([old], "old")
+    assert panel.action_button.isEnabled() and panel.draft_attachments == (attachment,)
+
+    panel.discard_conversation_drafts("old")
+    assert not panel.draft_attachment_paths()
+    panel.set_conversations([recent], "recent")
+    assert panel.input.toPlainText() == "另一段草稿"
+    panel.discard_conversation_drafts()
+    panel.set_conversations([old], "old")
+    assert panel.input.toPlainText() == ""
+    panel.set_conversations([recent], "recent")
+    assert panel.input.toPlainText() == ""
+
+
 def test_prepend_preserves_existing_viewport(panel, qtbot) -> None:
     panel.resize_for_work_area(QRect(0, 0, 1000, 520))
     panel.show()
@@ -443,7 +520,10 @@ def test_prepend_preserves_existing_viewport(panel, qtbot) -> None:
     qtbot.wait(30)
     scroll_bar = panel.scroll_area.verticalScrollBar()
     scroll_bar.setValue(scroll_bar.maximum() // 2)
+    qtbot.waitUntil(panel.latest_button.isVisible)
     old_value = scroll_bar.value()
+    anchor = panel.message_widget("m6")
+    viewport_offset = anchor.y() - old_value
 
     panel.prepend_messages(
         [
@@ -451,7 +531,9 @@ def test_prepend_preserves_existing_viewport(panel, qtbot) -> None:
             for index in range(5)
         ]
     )
+    panel.update_message("m11", text="末尾同时增长\n" * 45)
     qtbot.wait(30)
 
     assert scroll_bar.value() > old_value
+    assert anchor.y() - scroll_bar.value() == viewport_offset
     assert panel.message_ids[:5] == tuple(f"old{index}" for index in range(5))

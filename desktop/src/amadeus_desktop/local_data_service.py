@@ -84,6 +84,7 @@ from amadeus_desktop.vector_store import VectorStore
 SUMMARY_MESSAGE_THRESHOLD = 12
 SUMMARY_CHARACTER_THRESHOLD = 6_000
 MESSAGE_PAGE_SIZE = 40
+HISTORY_SEARCH_LIMIT = 100
 # The current durable user row is part of the SQL result and is removed by the
 # prompt budgeter, so fetch one extra row to retain 20 historical messages.
 PROMPT_RECENT_MESSAGE_LIMIT = 21
@@ -305,6 +306,7 @@ class LocalDataService(QObject):
     conversation_loaded = Signal(object)
     older_messages_loaded = Signal(object)
     history_loaded = Signal(object, str)
+    history_deleted = Signal(object)  # Deleted conversation ID, or None for all history.
     memories_loaded = Signal(object)
     memories_cleared = Signal(int)
     memory_sources_loaded = Signal(str, object)
@@ -1120,14 +1122,40 @@ class LocalDataService(QObject):
     # History -----------------------------------------------------------
     def refresh_history(self) -> None:
         selected = self._current_conversation_id or ""
+
+        def loaded(rows: tuple[Conversation, ...]) -> None:
+            if selected == (self._current_conversation_id or ""):
+                self.history_loaded.emit(rows, selected)
+
         request_id = self.runtime.submit(
-            lambda stores: stores.conversations.list_conversations(),
+            lambda stores: _recent_conversations(stores, selected),
             priority=DataPriority.INTERACTIVE,
-            on_success=lambda rows: self.history_loaded.emit(rows, selected),
+            on_success=loaded,
             on_failure=lambda category: self.operation_failed.emit("history", category),
         )
         if request_id is None:
             self._on_persistence_submission_failed("history")
+
+    def search_history_titles(
+        self,
+        query: str,
+        on_success: Callable[[tuple[Conversation, ...], bool], None],
+        on_failure: Callable[[str], None],
+        *,
+        before: tuple[datetime, str] | None = None,
+    ) -> None:
+        request_id = self.runtime.submit(
+            lambda stores: stores.conversations.list_conversations(
+                title_query=query, before=before, limit=HISTORY_SEARCH_LIMIT + 1
+            ),
+            priority=DataPriority.INTERACTIVE,
+            on_success=lambda rows: on_success(
+                rows[:HISTORY_SEARCH_LIMIT], len(rows) > HISTORY_SEARCH_LIMIT
+            ),
+            on_failure=on_failure,
+        )
+        if request_id is None:
+            on_failure("DataThreadStopped")
 
     def switch_conversation(self, conversation_id: str) -> None:
         self._load_conversation(conversation_id, source_message_id=None)
@@ -1158,14 +1186,9 @@ class LocalDataService(QObject):
             self.operation_failed.emit("rename_conversation", "DatabaseReadOnlyError")
             return
         request_id = self.runtime.submit(
-            lambda stores: (
-                stores.conversations.rename_conversation(conversation_id, title),
-                stores.conversations.list_conversations(),
-            ),
+            lambda stores: stores.conversations.rename_conversation(conversation_id, title),
             priority=DataPriority.INTERACTIVE,
-            on_success=lambda value: self.history_loaded.emit(
-                value[1], self._current_conversation_id or ""
-            ),
+            on_success=lambda _value: self.refresh_history(),
             on_failure=lambda category: self.operation_failed.emit("rename_conversation", category),
         )
         if request_id is None:
@@ -1195,13 +1218,14 @@ class LocalDataService(QObject):
                 conversation = stores.conversations.get_or_create_active_conversation()
             return _conversation_snapshot(stores, conversation)
 
+        def deleted(snapshot: ConversationSnapshot) -> None:
+            self.history_deleted.emit(conversation_id)
+            self._on_conversation_loaded(snapshot, failure_operation="delete_conversation")
+
         request_id = self.runtime.submit(
             operation,
             priority=DataPriority.INTERACTIVE,
-            on_success=lambda value: self._on_conversation_loaded(
-                value,
-                failure_operation="delete_conversation",
-            ),
+            on_success=deleted,
             on_failure=lambda category: self.operation_failed.emit("delete_conversation", category),
         )
         if request_id is None:
@@ -1218,13 +1242,14 @@ class LocalDataService(QObject):
             conversation = stores.conversations.create_conversation()
             return _conversation_snapshot(stores, conversation)
 
+        def cleared(snapshot: ConversationSnapshot) -> None:
+            self.history_deleted.emit(None)
+            self._on_conversation_loaded(snapshot, failure_operation="clear_history")
+
         request_id = self.runtime.submit(
             operation,
             priority=DataPriority.INTERACTIVE,
-            on_success=lambda value: self._on_conversation_loaded(
-                value,
-                failure_operation="clear_history",
-            ),
+            on_success=cleared,
             on_failure=lambda category: self.operation_failed.emit("clear_history", category),
         )
         if request_id is None:
@@ -2409,6 +2434,19 @@ def _conversation_snapshot(
     return _snapshot_from_page(stores, conversation, page)
 
 
+def _recent_conversations(stores: LocalDataStores, selected_id: str) -> tuple[Conversation, ...]:
+    recent = stores.conversations.list_conversations()
+    if not selected_id or any(row.conversation_id == selected_id for row in recent):
+        return recent
+    try:
+        selected = stores.conversations.get_conversation(selected_id)
+    except StorageNotFoundError:
+        return recent
+    if selected.profile_id != DEFAULT_PROFILE_ID:
+        return recent
+    return (*recent, selected)
+
+
 def _snapshot_from_page(
     stores: LocalDataStores,
     conversation: Conversation,
@@ -2416,7 +2454,7 @@ def _snapshot_from_page(
 ) -> ConversationSnapshot:
     return ConversationSnapshot(
         conversation,
-        stores.conversations.list_conversations(),
+        _recent_conversations(stores, conversation.conversation_id),
         page.items,
         _turns_from_messages(page.items),
         page.next_before_sequence,

@@ -32,8 +32,14 @@ The December 2 UI refresh passed 154 targeted Qt and controller tests in 42.23 s
 
 ## Next work
 
-1. Have the user try the refreshed source build in their usual layout. Prioritize feedback on composing a message, finding media controls and editing a reminder in the settings window. The repository launcher is `启动 Amadeus.cmd`.
-2. When the user can interrupt the desktop, exercise real lock/unlock and S3 sleep/resume across reminder deadlines. Compare the scheduled UTC time, visible post-resume notice, selected item or outstanding filter, and durable receipt count.
+History title search runs on the local data thread. Its pages contain up to 100 matches, ordered by last activity and conversation ID. Typing a query preserves the active chat. Opening a match outside the 200 recent conversations must keep its ID in the chat selector and send messages to that same conversation. Recent-list refreshes preserve unsent text and attachment drafts. The selector and history show local time, and SQLite stores UTC.
+
+Opening a source from memory or reminders first previews the original message in history. Choosing `打开完整会话` switches the active chat to the source conversation and resumes its ordinary 40-message pagination.
+
+This iteration passed 153 offscreen tests across ten modules in 68.19 seconds. The end-to-end case used 202 identically named conversations, loaded three pages, clicked the oldest entry, sent through a scripted provider, checked the persisted conversation ID and recovered the previous draft. Ruff lint and format passed for `desktop/src` and `desktop/tests` (203 Python files).
+
+1. The next history improvement is paging backward from a reminder or memory source in another conversation while keeping the current chat and draft in place. Exercise both conversation IDs and the selected source message using disposable data. The repository launcher is `启动 Amadeus.cmd`.
+2. Real lock/unlock and S3 sleep/resume remain on hold until the user explicitly asks to start them. When authorized, compare the scheduled UTC time, visible post-resume notice, selected item or outstanding filter, and durable receipt count.
 3. Real camera capture requires a camera-equipped machine. Live provider checks require separate permission and fake credentials remain the default for automated coverage.
 4. Start P8 only when the user designates a final candidate. Its three-day use, eight-hour stability and physical DPI/mixed-monitor/disconnect checks remain outstanding.
 

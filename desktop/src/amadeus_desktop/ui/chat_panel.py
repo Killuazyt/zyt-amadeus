@@ -70,6 +70,7 @@ from amadeus_desktop.storage_models import (
 )
 from amadeus_desktop.temporal_commitments import TemporalDraftSpec
 from amadeus_desktop.temporal_parser import resolve_system_wall_time
+from amadeus_desktop.ui.conversation_time import conversation_time
 from amadeus_desktop.ui.theme import apply_surface_theme
 from amadeus_desktop.ui.tray import create_app_icon
 
@@ -577,6 +578,7 @@ class ChatPanel(QWidget):
         self._privacy_mode = False
         self._messages: dict[str, MessageBubble] = {}
         self._message_order: list[str] = []
+        self._following_latest = True
         self._bubble_resize_scheduled = False
         self._chat_enabled = True
         self._storage_ready = True
@@ -687,7 +689,14 @@ class ChatPanel(QWidget):
         self.empty_state.setWordWrap(True)
         self.message_layout.addWidget(self.empty_state, 1)
         self.scroll_area.setWidget(self.message_container)
-        self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
+
+        self.latest_button = QPushButton("回到最新消息")
+        self.latest_button.setAutoDefault(False)
+        self.latest_button.hide()
+        self.latest_button.clicked.connect(self._jump_to_latest)
+        scroll_bar = self.scroll_area.verticalScrollBar()
+        scroll_bar.valueChanged.connect(self._on_scroll_value_changed)
+        scroll_bar.rangeChanged.connect(self._on_scroll_range_changed)
 
         self.status_label = QLabel("就绪")
         self.status_label.setObjectName("conversationStatus")
@@ -849,6 +858,7 @@ class ChatPanel(QWidget):
         layout.addWidget(header_frame)
         layout.addWidget(session_bar)
         layout.addWidget(self.scroll_area, 1)
+        layout.addWidget(self.latest_button, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(composer_frame)
 
         self._escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
@@ -922,6 +932,18 @@ class ChatPanel(QWidget):
 
     def set_attachment_root(self, root: str | Path) -> None:
         self._attachment_root = Path(root)
+
+    def discard_conversation_drafts(self, conversation_id: str | None = None) -> None:
+        """Forget drafts after the backing conversations have been deleted or replaced."""
+        if conversation_id is None:
+            self._conversation_drafts.clear()
+            self._conversation_attachment_drafts.clear()
+        else:
+            self._conversation_drafts.pop(conversation_id, None)
+            self._conversation_attachment_drafts.pop(conversation_id, None)
+        if conversation_id is None or conversation_id == self._current_conversation_id:
+            self.input.clear()
+            self.clear_draft_attachments()
 
     def set_attachment_processing(self, busy: bool) -> None:
         self._attachment_busy = bool(busy)
@@ -1149,17 +1171,6 @@ class ChatPanel(QWidget):
 
         previous_id = self._current_conversation_id
         rows = [_conversation_spec(conversation) for conversation in conversations]
-        valid_ids = {conversation_id for conversation_id, _label, _tooltip in rows}
-        self._conversation_drafts = {
-            conversation_id: draft
-            for conversation_id, draft in self._conversation_drafts.items()
-            if conversation_id in valid_ids
-        }
-        self._conversation_attachment_drafts = {
-            conversation_id: attachments
-            for conversation_id, attachments in self._conversation_attachment_drafts.items()
-            if conversation_id in valid_ids
-        }
         with QSignalBlocker(self.conversation_combo):
             self.conversation_combo.clear()
             selected_index = -1
@@ -1174,24 +1185,20 @@ class ChatPanel(QWidget):
                 self.conversation_combo.setCurrentIndex(0)
 
         current_data = self.conversation_combo.currentData()
-        self._current_conversation_id = None if current_data is None else str(current_data)
-        if previous_id is not None and previous_id != self._current_conversation_id:
-            self.input.setPlainText(
-                self._conversation_drafts.get(self._current_conversation_id or "", "")
-            )
+        next_id = None if current_data is None else str(current_data)
+        if self._history_ready and previous_id != next_id:
+            self._remember_current_draft()
+            self.input.setPlainText(self._conversation_drafts.get(next_id or "", ""))
             self._draft_attachments = list(
-                self._conversation_attachment_drafts.get(
-                    self._current_conversation_id or "",
-                    (),
-                )
+                self._conversation_attachment_drafts.get(next_id or "", ())
             )
             self._render_draft_attachments()
+            self._sync_action_enabled()
+        self._current_conversation_id = next_id
         self._history_ready = True
         self._sync_conversation_controls()
 
     def set_conversation_switch_pending(self, pending: bool) -> None:
-        if pending and not self._conversation_switch_pending:
-            self._remember_current_draft()
         self._conversation_switch_pending = bool(pending)
         self.input.setEnabled(
             self._chat_enabled and self._storage_ready and not self._conversation_switch_pending
@@ -1300,15 +1307,30 @@ class ChatPanel(QWidget):
         self._has_older_messages = has_older
         self._loading_older_messages = loading
         if has_older and not loading:
-            QTimer.singleShot(
-                0,
-                self,
-                lambda: self._on_scroll_value_changed(self.scroll_area.verticalScrollBar().value()),
-            )
+            QTimer.singleShot(0, self, self._load_older_at_top)
+
+    @Slot()
+    def _jump_to_latest(self) -> None:
+        self._following_latest = True
+        self.latest_button.hide()
+        bar = self.scroll_area.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    @Slot(int, int)
+    def _on_scroll_range_changed(self, _minimum: int, maximum: int) -> None:
+        if self._following_latest or self.scroll_area.verticalScrollBar().value() >= maximum:
+            self._jump_to_latest()
 
     @Slot(int)
     def _on_scroll_value_changed(self, value: int) -> None:
-        if value > 0 or not self._has_older_messages or self._loading_older_messages:
+        bar = self.scroll_area.verticalScrollBar()
+        self._following_latest = bar.maximum() - value <= 24
+        self.latest_button.setVisible(bool(self._messages) and not self._following_latest)
+        self._load_older_at_top()
+
+    def _load_older_at_top(self) -> None:
+        bar = self.scroll_area.verticalScrollBar()
+        if bar.value() > 0 or not self._has_older_messages or self._loading_older_messages:
             return
         self._loading_older_messages = True
         self.load_older_requested.emit()
@@ -1330,7 +1352,6 @@ class ChatPanel(QWidget):
     ) -> MessageBubble:
         if message_id in self._messages:
             raise ValueError(f"A chat message with id {message_id!r} already exists.")
-        follow_tail = self._is_near_bottom()
         bubble = self._create_bubble(
             message_id,
             _normalise_role(role),
@@ -1347,8 +1368,6 @@ class ChatPanel(QWidget):
         self._message_order.append(message_id)
         self.message_layout.addWidget(bubble, 0, _bubble_alignment(bubble.role))
         self._after_message_change()
-        if follow_tail:
-            self._scroll_to_bottom_later()
         return bubble
 
     def update_message(
@@ -1362,7 +1381,6 @@ class ChatPanel(QWidget):
         attachments: tuple[AttachmentSnapshot, ...] | None = None,
     ) -> MessageBubble:
         bubble = self._messages[message_id]
-        follow_tail = self._is_near_bottom()
         bubble.set_message(
             bubble.text if text is None else text,
             status=status,
@@ -1372,8 +1390,6 @@ class ChatPanel(QWidget):
         bubble.set_retry_enabled(not self._turn_locked)
         if attachments is not None:
             bubble.set_attachments(attachments)
-        if follow_tail:
-            self._scroll_to_bottom_later()
         return bubble
 
     def prepend_messages(self, messages: Iterable[object]) -> None:
@@ -1384,7 +1400,10 @@ class ChatPanel(QWidget):
 
         scroll_bar = self.scroll_area.verticalScrollBar()
         old_value = scroll_bar.value()
-        old_maximum = scroll_bar.maximum()
+        # Preserve the first existing message's offset. The bottom can move
+        # independently if the last reply streams while this page is laid out.
+        anchor = self._messages[self._message_order[0]] if self._message_order else None
+        old_y = anchor.y() if anchor is not None else 0
         for index, (
             message_id,
             role,
@@ -1416,7 +1435,13 @@ class ChatPanel(QWidget):
         self._after_message_change()
 
         def preserve_viewport() -> None:
-            scroll_bar.setValue(old_value + scroll_bar.maximum() - old_maximum)
+            if (
+                anchor is not None
+                and self._messages.get(anchor.message_id) is anchor
+                and not self._following_latest
+                and scroll_bar.value() == old_value
+            ):
+                scroll_bar.setValue(old_value + anchor.y() - old_y)
 
         QTimer.singleShot(0, self.scroll_area, preserve_viewport)
 
@@ -1488,6 +1513,10 @@ class ChatPanel(QWidget):
         self.prepend_messages(specs)
 
     def clear_messages(self) -> None:
+        self._has_older_messages = False
+        self._loading_older_messages = False
+        self._following_latest = True
+        self.latest_button.hide()
         for bubble in self._messages.values():
             self.message_layout.removeWidget(bubble)
             bubble.deleteLater()
@@ -1815,22 +1844,6 @@ class ChatPanel(QWidget):
         self._bubble_resize_scheduled = False
         self._resize_bubbles()
 
-    def _is_near_bottom(self) -> bool:
-        scroll_bar = self.scroll_area.verticalScrollBar()
-        return scroll_bar.maximum() - scroll_bar.value() <= 24
-
-    def _scroll_to_bottom_later(self) -> None:
-        def scroll() -> None:
-            scroll_bar = self.scroll_area.verticalScrollBar()
-            scroll_bar.setValue(scroll_bar.maximum())
-            QTimer.singleShot(
-                0,
-                self.scroll_area,
-                lambda: scroll_bar.setValue(scroll_bar.maximum()),
-            )
-
-        QTimer.singleShot(0, self.scroll_area, scroll)
-
 
 def _member(value: object, *names: str, default: Any = ...) -> Any:
     for name in names:
@@ -1895,10 +1908,9 @@ def _conversation_spec(conversation: object) -> tuple[str, str, str]:
         "created_at",
         default="",
     )
-    formatter = getattr(timestamp, "strftime", None)
-    updated = str(formatter("%m-%d %H:%M")) if callable(formatter) else str(timestamp).strip()
+    updated = conversation_time(timestamp, compact=True)
     label = title if not updated else f"{title} · {updated}"
-    tooltip = title if not updated else f"{title}\n最后活动：{updated}"
+    tooltip = title if not updated else f"{title}\n最后活动：{conversation_time(timestamp)}"
     return conversation_id, label, tooltip
 
 
