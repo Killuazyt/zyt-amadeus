@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -32,11 +33,12 @@ class PetSettingsPage(QWidget):
         super().__init__(parent)
         self._assets: tuple[LoadedPetAsset, ...] = ()
         title = QLabel("桌宠")
-        title.setStyleSheet("font-size: 18px; font-weight: 650;")
+        title.setProperty("uiRole", "pageTitle")
         self.pet_combo = QComboBox()
         self.pet_combo.setObjectName("activePetCombo")
         self.metadata = QLabel()
         self.metadata.setWordWrap(True)
+        self.metadata.setProperty("uiRole", "description")
 
         self.import_button = QToolButton()
         self.import_button.setText("导入…")
@@ -46,6 +48,7 @@ class PetSettingsPage(QWidget):
         self.import_archive_action = menu.addAction("导入 .codex-pet 压缩包…")
         self.import_button.setMenu(menu)
         self.remove_button = QPushButton("移除")
+        self.remove_button.setProperty("variant", "danger")
         asset_actions = QHBoxLayout()
         asset_actions.addWidget(self.import_button)
         asset_actions.addWidget(self.remove_button)
@@ -59,16 +62,20 @@ class PetSettingsPage(QWidget):
         self.speed.setSuffix("%")
         self.reset_position_button = QPushButton("恢复默认位置")
 
-        form = QFormLayout()
-        form.addRow("当前资源包", self.pet_combo)
-        form.addRow("资源信息", self.metadata)
-        form.addRow("", asset_actions)
-        form.addRow("显示缩放", self.scale)
-        form.addRow("动画速度", self.speed)
-        form.addRow("", self.reset_position_button)
+        assets = QGroupBox("桌宠资源")
+        asset_form = QFormLayout(assets)
+        asset_form.addRow("当前资源包", self.pet_combo)
+        asset_form.addRow("资源信息", self.metadata)
+        asset_form.addRow("", asset_actions)
+        playback = QGroupBox("显示与动作")
+        playback_form = QFormLayout(playback)
+        playback_form.addRow("显示缩放", self.scale)
+        playback_form.addRow("动画速度", self.speed)
+        playback_form.addRow("", self.reset_position_button)
         layout = QVBoxLayout(self)
         layout.addWidget(title)
-        layout.addLayout(form)
+        layout.addWidget(assets)
+        layout.addWidget(playback)
         layout.addStretch(1)
 
         self.pet_combo.currentIndexChanged.connect(self._pet_selected)

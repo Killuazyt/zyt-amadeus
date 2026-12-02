@@ -22,10 +22,19 @@ A recording notifier, the production scheduler and a disposable database reprodu
 
 Clicking the native aggregate notification opened the outstanding-reminders filter. The two visible IDs matched the two due reminders exactly; the separate draft stayed out of the list. The probe recorded one native click and two durable surfaced records.
 
+## Desktop UI
+
+The settings window, chat panel, tray menu and fallback control window share the Qt Widgets theme in `desktop/src/amadeus_desktop/ui/theme.py`. Apply it to the window that owns the controls. The pet canvas uses its own transparent rendering. Settings pages declare semantic label roles and button variants. Keep the native settings window frame, keyboard focus, scrollable forms and visible save actions when editing layouts.
+
+In compact chat, the composer keeps attachment, media tools and privacy within reach. While recording or sharing, keep the indicator and stop action visible even when media tools are collapsed. Exercise this case and reminder confirmation cards at narrow widths when changing the composer. Use temporary data and a scripted model for screenshots.
+
+The December 2 UI refresh passed 154 targeted Qt and controller tests in 42.23 seconds. Ruff passed for `desktop/src` and `desktop/tests` (201 files formatted). At native Windows 125% scale, all 11 settings pages fit the work area. The model and reminder pages kept their 680 × 600 client area. Three scripted chat turns exercised the real controller, and composing, sending, timeline scrolling and opening media controls worked at 280, 320, 380 and 400 logical pixels wide. The greeting bubble kept its transparent corners and left focus alone. These results cover the UI iteration. A full regression and installer build are still separate checks.
+
 ## Next work
 
-1. On a day when the user can interrupt the desktop, exercise real lock/unlock and S3 sleep/resume across reminder deadlines. Compare the scheduled UTC time, visible post-resume notice, selected item or outstanding filter, and durable receipt count. The December 2 host run deferred both scenarios at the user's request.
-2. Real camera capture requires a camera-equipped machine. Live provider checks require separate permission and fake credentials remain the default for automated coverage.
-3. Start P8 only when the user designates a final candidate. Its three-day use, eight-hour stability and physical DPI/mixed-monitor/disconnect checks remain outstanding.
+1. Have the user try the refreshed source build in their usual layout. Prioritize feedback on composing a message, finding media controls and editing a reminder in the settings window. The repository launcher is `启动 Amadeus.cmd`.
+2. When the user can interrupt the desktop, exercise real lock/unlock and S3 sleep/resume across reminder deadlines. Compare the scheduled UTC time, visible post-resume notice, selected item or outstanding filter, and durable receipt count.
+3. Real camera capture requires a camera-equipped machine. Live provider checks require separate permission and fake credentials remain the default for automated coverage.
+4. Start P8 only when the user designates a final candidate. Its three-day use, eight-hour stability and physical DPI/mixed-monitor/disconnect checks remain outstanding.
 
 During small-fix iterations, run only the checks, Git, CI or packaging operations requested for that iteration. Before a push, scan the source candidate and existing distribution outputs. Keep private conversations, exports, backups, logs, credentials, local screenshots and imported assets outside Git. Retain the exact approved media hashes and rights notices checked by the asset scanner.

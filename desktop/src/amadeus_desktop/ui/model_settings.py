@@ -177,6 +177,7 @@ class ModelSettingsWindow(QWidget):
             "已保存的密钥不会回显；留空表示继续使用它。"
         )
         self.privacy_notice.setWordWrap(True)
+        self.privacy_notice.setProperty("uiRole", "description")
         self.privacy_notice.setObjectName("credentialPrivacyNotice")
         self.privacy_notice.setSizePolicy(
             QSizePolicy.Policy.Preferred,
@@ -184,6 +185,7 @@ class ModelSettingsWindow(QWidget):
         )
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
+        self.status_label.setProperty("uiRole", "status")
         self.status_label.setObjectName("modelSettingsStatus")
         self.status_label.setSizePolicy(
             QSizePolicy.Policy.Preferred,
@@ -193,6 +195,7 @@ class ModelSettingsWindow(QWidget):
         self.test_button = QPushButton("测试连接")
         self.test_button.clicked.connect(self._start_test)
         self.save_button = QPushButton("保存并启用")
+        self.save_button.setProperty("variant", "primary")
         self.save_button.clicked.connect(self._request_save)
         self.close_button = QPushButton("关闭")
         self.close_button.clicked.connect(self.close)
@@ -218,6 +221,9 @@ class ModelSettingsWindow(QWidget):
         self.scroll_area.setWidget(self.scroll_content)
 
         layout = QVBoxLayout(self)
+        title = QLabel("模型提供商")
+        title.setProperty("uiRole", "pageTitle")
+        layout.addWidget(title)
         layout.addWidget(self.scroll_area, 1)
         layout.addWidget(self.status_label)
         layout.addLayout(buttons)

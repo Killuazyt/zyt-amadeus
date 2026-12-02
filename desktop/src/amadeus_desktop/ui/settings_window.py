@@ -4,8 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QCursor, QHideEvent, QKeyEvent, QShowEvent
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QCursor,
+    QFont,
+    QFontDatabase,
+    QHideEvent,
+    QIcon,
+    QIconEngine,
+    QKeyEvent,
+    QPainter,
+    QPalette,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,22 +42,24 @@ from amadeus_desktop.ui.persona_page import PersonaPage
 from amadeus_desktop.ui.pet_settings_page import PetSettingsPage
 from amadeus_desktop.ui.proactive_page import ProactivePage
 from amadeus_desktop.ui.reminders_page import RemindersPage
+from amadeus_desktop.ui.theme import apply_surface_theme, high_contrast
+from amadeus_desktop.ui.tray import create_app_icon
 
 _PAGE_SPECS = (
-    ("general", "常规"),
-    ("pet", "桌宠"),
-    ("model", "模型提供商"),
-    ("voice", "语音"),
-    ("visual", "屏幕与相机"),
-    ("persona", "角色"),
-    ("history", "聊天历史"),
-    ("memory", "长期记忆"),
-    ("reminders", "提醒"),
-    ("proactive", "主动互动"),
-    ("diagnostics", "诊断"),
+    ("general", "常规", "\ue713"),  # Setting
+    ("pet", "桌宠", "\ue76e"),  # Emoji2
+    ("model", "模型提供商", "\ue71b"),  # Link
+    ("voice", "语音", "\ue720"),  # Microphone
+    ("visual", "屏幕与相机", "\ue722"),  # Camera
+    ("persona", "角色", "\ue77b"),  # Contact
+    ("history", "聊天历史", "\ue81c"),  # History
+    ("memory", "长期记忆", "\ue8f1"),  # Library
+    ("reminders", "提醒", "\uea8f"),  # Ringer
+    ("proactive", "主动互动", "\ue8f2"),  # ChatBubbles
+    ("diagnostics", "诊断", "\ue9d9"),  # Diagnostic
 )
-_PAGE_INDEX = {name: index for index, (name, _label) in enumerate(_PAGE_SPECS)}
-_INDEX_PAGE = {index: name for name, index in _PAGE_INDEX.items()}
+_PAGE_NAMES = tuple(name for name, _label, _glyph in _PAGE_SPECS)
+_PAGE_INDEX = {name: index for index, name in enumerate(_PAGE_NAMES)}
 _WINDOW_FLAGS = (
     Qt.WindowType.Window
     | Qt.WindowType.WindowTitleHint
@@ -55,11 +70,39 @@ _WINDOW_FLAGS = (
 )
 
 
+class _NavigationIcon(QIconEngine):
+    """Draw the installed Windows symbol font directly at the requested icon size."""
+
+    def __init__(self, family: str, glyph: str) -> None:
+        super().__init__()
+        self.family = family
+        self.glyph = glyph
+
+    def clone(self) -> QIconEngine:
+        return _NavigationIcon(self.family, self.glyph)
+
+    def paint(self, painter: QPainter, rect: QRect, mode: QIcon.Mode, state: QIcon.State) -> None:
+        selected = mode == QIcon.Mode.Selected
+        if high_contrast():
+            role = QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
+            color = QApplication.palette().color(role)
+        else:
+            color = QColor("#ffffff" if selected else "#c6d4dd")
+        font = QFont(self.family)
+        font.setPixelSize(min(rect.width(), rect.height()))
+        painter.save()
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.glyph)
+        painter.restore()
+
+
 class _CurrentPageStack(QStackedWidget):
     """Size the shell from the visible page instead of every hidden page."""
 
     def __init__(self) -> None:
         super().__init__()
+        self.setContentsMargins(13, 11, 13, 5)
         self.currentChanged.connect(self._refresh_size_hint)
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt API name
@@ -67,14 +110,26 @@ class _CurrentPageStack(QStackedWidget):
         if current is None:
             return super().sizeHint()
         hint = current.sizeHint()
-        return hint if hint.isValid() else super().sizeHint()
+        return self._with_margins(hint) if hint.isValid() else super().sizeHint()
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API name
         current = self.currentWidget()
         if current is None:
             return super().minimumSizeHint()
         hint = current.minimumSizeHint()
-        return hint if hint.isValid() else super().minimumSizeHint()
+        return self._with_margins(hint) if hint.isValid() else super().minimumSizeHint()
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt API name
+        # Wrapped labels inside scrolled pages can report the entire document height.
+        # The native frame may use that hint as its minimum height during a resize.
+        return False
+
+    def heightForWidth(self, _width: int) -> int:  # noqa: N802 - Qt API name
+        return -1
+
+    def _with_margins(self, page_size: QSize) -> QSize:
+        edges = self.contentsMargins()
+        return page_size + QSize(edges.left() + edges.right(), edges.top() + edges.bottom())
 
     @Slot(int)
     def _refresh_size_hint(self, _index: int) -> None:
@@ -142,40 +197,83 @@ class SettingsWindow(QDialog):
         for page in self._pages:
             self._prepare_embedded_page(page)
 
-        title = QLabel("Amadeus 设置")
-        title.setObjectName("settingsTitle")
-        title.setStyleSheet("font-size: 20px; font-weight: 650;")
+        rail = QWidget()
+        rail.setObjectName("settingsRail")
+        rail.setFixedWidth(178)
+        mark = QLabel()
+        mark.setObjectName("settingsBrandMark")
+        mark.setFixedSize(38, 38)
+        icon = QApplication.windowIcon()
+        if icon.isNull():
+            icon = create_app_icon()
+        mark.setPixmap(icon.pixmap(mark.size(), 3.0))
+        brand = QLabel("Amadeus")
+        brand.setObjectName("settingsBrand")
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(6, 0, 0, 0)
+        brand_row.setSpacing(10)
+        brand_row.addWidget(mark)
+        brand_row.addWidget(brand, 1)
 
         self.navigation = QListWidget()
         self.navigation.setObjectName("settingsNavigation")
         self.navigation.setAccessibleName("设置页面")
         self.navigation.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.navigation.setMinimumWidth(154)
-        self.navigation.setMaximumWidth(210)
-        for name, label in _PAGE_SPECS:
+        self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.navigation.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.navigation.setIconSize(QSize(17, 17))
+        self.navigation.setSpacing(2)
+        families = QFontDatabase.families()
+        symbol_font = next(
+            (
+                family
+                for family in ("Segoe Fluent Icons", "Segoe MDL2 Assets")
+                if family in families
+            ),
+            None,
+        )
+        for name, label, glyph in _PAGE_SPECS:
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, name)
+            item.setSizeHint(QSize(0, 36))
+            if symbol_font is not None:
+                item.setIcon(QIcon(_NavigationIcon(symbol_font, glyph)))
             self.navigation.addItem(item)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(10, 22, 10, 12)
+        rail_layout.setSpacing(20)
+        rail_layout.addLayout(brand_row)
+        rail_layout.addWidget(self.navigation, 1)
 
         self.stack = _CurrentPageStack()
         self.stack.setObjectName("settingsPages")
         for page in self._pages:
             self.stack.addWidget(page)
 
-        body = QHBoxLayout()
-        body.addWidget(self.navigation)
-        body.addWidget(self.stack, 1)
-
         self.close_button = QPushButton("关闭")
+        self.close_button.setObjectName("settingsClose")
         self.close_button.clicked.connect(self.close)
-        footer = QHBoxLayout()
+        footer_panel = QWidget()
+        footer_panel.setObjectName("settingsFooter")
+        footer = QHBoxLayout(footer_panel)
+        footer.setContentsMargins(22, 8, 22, 8)
         footer.addStretch(1)
         footer.addWidget(self.close_button)
 
-        layout = QVBoxLayout(self)
-        layout.addWidget(title)
-        layout.addLayout(body, 1)
-        layout.addLayout(footer)
+        workspace = QWidget()
+        workspace.setObjectName("settingsWorkspace")
+        content = QVBoxLayout(workspace)
+        content.setSpacing(0)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.addWidget(self.stack, 1)
+        content.addWidget(footer_panel)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(rail)
+        layout.addWidget(workspace, 1)
+        apply_surface_theme(self)
 
         embedded_close = getattr(self.model_page, "close_button", None)
         if isinstance(embedded_close, QWidget):
@@ -188,11 +286,12 @@ class SettingsWindow(QDialog):
 
     @property
     def current_page(self) -> str:
-        return _INDEX_PAGE.get(self.stack.currentIndex(), "general")
+        index = self.stack.currentIndex()
+        return _PAGE_NAMES[index] if 0 <= index < len(_PAGE_NAMES) else "general"
 
     @property
     def page_names(self) -> tuple[str, ...]:
-        return tuple(name for name, _label in _PAGE_SPECS)
+        return _PAGE_NAMES
 
     def page(self, name: str) -> QWidget:
         try:
@@ -280,11 +379,10 @@ class SettingsWindow(QDialog):
 
     @Slot(int)
     def _on_page_changed(self, index: int) -> None:
-        page = _INDEX_PAGE.get(index)
-        if page is None:
+        if not 0 <= index < len(_PAGE_NAMES):
             return
         self.stack.setCurrentIndex(index)
-        self.page_changed.emit(page)
+        self.page_changed.emit(_PAGE_NAMES[index])
 
     def _cancel_embedded_transient_work(self) -> None:
         cancel = getattr(self.model_page, "cancel_test", None)
@@ -299,6 +397,9 @@ class SettingsWindow(QDialog):
     def _prepare_embedded_page(page: QWidget) -> None:
         page.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout = page.layout()
+        if layout is not None and 0 < layout.spacing() < 9:
+            layout.setSpacing(9)
 
     def _finish_activation(self, generation: int, preferred_size: QSize) -> None:
         """Reconcile the native frame after Qt's deferred first layout pass."""

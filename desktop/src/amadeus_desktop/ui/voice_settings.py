@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFormLayout,
+    QGroupBox,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -45,6 +46,11 @@ class VoiceSettingsPage(QWidget):
         self.hands_free_check = QCheckBox("允许在聊天面板中显式开启免提 VAD")
         self.hands_free_check.setChecked(bool(settings["hands_free_enabled"]))
         self.credential_source = QComboBox()
+        for combo in (self.input_combo, self.output_combo, self.credential_source):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            combo.setMinimumContentsLength(16)
         self.credential_source.addItem("独立 MiMo 语音密钥", "independent")
         del text_credential_reusable, multimodal_credential_reusable
         for profile in reusable_mimo_profiles:
@@ -71,30 +77,42 @@ class VoiceSettingsPage(QWidget):
             "mimo-v2.5-tts / mimo_default / WAV。原始麦克风音频不写入历史。"
         )
         self.contract.setWordWrap(True)
+        self.contract.setProperty("uiRole", "description")
         self.privacy = QLabel(
             "即使允许免提，麦克风和播音也不会自动启动；密钥只进入 Windows 凭据管理器。"
         )
         self.privacy.setWordWrap(True)
+        self.privacy.setProperty("uiRole", "description")
         self.status = QLabel()
         self.status.setWordWrap(True)
+        self.status.setProperty("uiRole", "status")
         self.save_button = QPushButton("保存语音设置")
+        self.save_button.setProperty("variant", "primary")
         self.save_button.clicked.connect(self._save)
 
-        form = QFormLayout()
-        form.addRow("麦克风", self.input_combo)
-        form.addRow("输出设备", self.output_combo)
-        form.addRow("凭据来源", self.credential_source)
-        form.addRow("独立 API 密钥", self.secret_edit)
-        form.addRow("连接超时", self.connect_timeout)
-        form.addRow("请求超时", self.request_timeout)
+        title = QLabel("语音")
+        title.setProperty("uiRole", "pageTitle")
+        devices = QGroupBox("录音与播放")
+        device_form = QFormLayout(devices)
+        device_form.addRow(self.enabled_check)
+        device_form.addRow("麦克风", self.input_combo)
+        device_form.addRow("输出设备", self.output_combo)
+        device_form.addRow(self.hands_free_check)
+        connection = QGroupBox("MiMo 语音连接")
+        connection_form = QFormLayout(connection)
+        connection_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        connection_form.addRow("凭据来源", self.credential_source)
+        connection_form.addRow("独立 API 密钥", self.secret_edit)
+        connection_form.addRow("连接超时", self.connect_timeout)
+        connection_form.addRow("请求超时", self.request_timeout)
+        connection_form.addRow(self.contract)
         layout = QVBoxLayout(self)
-        layout.addWidget(self.enabled_check)
-        layout.addLayout(form)
-        layout.addWidget(self.hands_free_check)
-        layout.addWidget(self.contract)
+        layout.addWidget(title)
         layout.addWidget(self.privacy)
+        layout.addWidget(devices)
+        layout.addWidget(connection)
         layout.addWidget(self.status)
-        layout.addWidget(self.save_button)
+        layout.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignRight)
         layout.addStretch(1)
 
         self._catalog.changed.connect(self._reload_devices)

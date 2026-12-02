@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from html import escape
 from types import MappingProxyType
 from uuid import uuid4
 
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -28,6 +31,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -202,16 +206,25 @@ class ProviderSettingsPage(QWidget):
 
         self.profile_list = QListWidget()
         self.profile_list.setAccessibleName("模型提供商 Profile")
+        self.profile_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.profile_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.add_button = QPushButton("新增")
         self.copy_button = QPushButton("复制")
         self.delete_button = QPushButton("删除")
+        self.delete_button.setProperty("variant", "danger")
         list_buttons = QHBoxLayout()
-        list_buttons.addWidget(self.add_button)
         list_buttons.addWidget(self.copy_button)
         list_buttons.addWidget(self.delete_button)
         left = QWidget()
         left_layout = QVBoxLayout(left)
-        left_layout.addWidget(QLabel(f"Profile（最多 {MAX_PROVIDER_PROFILES} 个）"))
+        left_layout.setContentsMargins(0, 0, 8, 0)
+        profile_heading = QLabel("配置列表")
+        profile_heading.setProperty("uiRole", "sectionTitle")
+        profile_heading.setToolTip(f"最多可保存 {MAX_PROVIDER_PROFILES} 个 Profile")
+        list_header = QHBoxLayout()
+        list_header.addWidget(profile_heading, 1)
+        list_header.addWidget(self.add_button)
+        left_layout.addLayout(list_header)
         left_layout.addWidget(self.profile_list, 1)
         left_layout.addLayout(list_buttons)
 
@@ -223,6 +236,7 @@ class ProviderSettingsPage(QWidget):
         self.protocol_value = QLabel()
         self.capability_disclosure = QLabel()
         self.capability_disclosure.setWordWrap(True)
+        self.capability_disclosure.setProperty("uiRole", "description")
         self.endpoint_combo = QComboBox()
         self.endpoint_edit = QLineEdit()
         self.auth_value = QComboBox()
@@ -253,6 +267,7 @@ class ProviderSettingsPage(QWidget):
         self.cache_check = QCheckBox("显式启用当前 Profile 的提示词缓存")
         self.cache_disclosure = QLabel()
         self.cache_disclosure.setWordWrap(True)
+        self.cache_disclosure.setProperty("uiRole", "description")
         self.test_role = QComboBox()
         for role, label in _ROLE_LABELS.items():
             self.test_role.addItem(label, role.value)
@@ -260,17 +275,26 @@ class ProviderSettingsPage(QWidget):
         self.assignments: dict[ProviderRole, QComboBox] = {
             role: QComboBox() for role in ProviderRole
         }
+        for combo in (*self.assignments.values(), self.endpoint_combo):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            combo.setMinimumContentsLength(12)
         self.status = QLabel()
         self.status.setWordWrap(True)
+        self.status.setProperty("uiRole", "status")
         self.status_label = self.status
-        self.save_button = QPushButton("保存全部 Profile 与任务分配")
+        self.save_button = QPushButton("保存全部配置")
+        self.save_button.setToolTip("保存全部 Profile 与任务分配")
+        self.save_button.setProperty("variant", "primary")
 
-        form = QFormLayout()
-        form.addRow("目录类型", self.catalog_combo)
+        connection = QGroupBox("提供商连接")
+        form = QFormLayout(connection)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.addRow("提供商类型", self.catalog_combo)
         form.addRow("显示名称", self.name_edit)
-        form.addRow("状态", self.enabled_check)
+        form.addRow(self.enabled_check)
         form.addRow("协议", self.protocol_value)
-        form.addRow("能力注册", self.capability_disclosure)
         endpoint_row = QWidget()
         endpoint_layout = QVBoxLayout(endpoint_row)
         endpoint_layout.setContentsMargins(0, 0, 0, 0)
@@ -279,48 +303,95 @@ class ProviderSettingsPage(QWidget):
         form.addRow("Base URL", endpoint_row)
         form.addRow("鉴权", self.auth_value)
         form.addRow("API 密钥", self.secret_edit)
-        for role, label in _ROLE_LABELS.items():
-            form.addRow(f"{label}模型", self.role_models[role])
-        form.addRow("连接超时（秒）", self.connect_timeout)
-        form.addRow("总请求超时（秒）", self.request_timeout)
-        form.addRow("首包超时建议（秒）", self.first_chunk_timeout)
-        form.addRow("流空闲超时（秒）", self.idle_timeout)
-        form.addRow("输出上限", self.output_limit)
-        form.addRow("temperature", self.temperature)
-        form.addRow("top_p", self.top_p)
-        form.addRow("", self.stream_check)
-        form.addRow("", self.cache_check)
-        form.addRow("缓存披露", self.cache_disclosure)
-        form.addRow("连接测试任务", self.test_role)
-        form.addRow("", self.test_button)
-        for role, label in _ROLE_LABELS.items():
-            form.addRow(f"{label}分配", self.assignments[role])
-        form.addRow("", self.status)
-        form.addRow("", self.save_button)
+        form.addRow(self.capability_disclosure)
+        model_group = QGroupBox("当前配置的模型")
+        models = QFormLayout(model_group)
+        models.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        assignment_group = QGroupBox("各项任务使用的配置")
+        assignments = QFormLayout(assignment_group)
+        assignments.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        for role, label in (
+            (ProviderRole.CONVERSATION, "主对话"),
+            (ProviderRole.SUMMARY, "会话摘要"),
+            (ProviderRole.MEMORY, "记忆处理"),
+            (ProviderRole.VISION, "视觉分析"),
+        ):
+            self.role_models[role].setToolTip(_ROLE_LABELS[role])
+            self.assignments[role].setToolTip(_ROLE_LABELS[role])
+            models.addRow(label, self.role_models[role])
+            assignments.addRow(label, self.assignments[role])
+        models.addRow("测试任务", self.test_role)
+        models.addRow("", self.test_button)
+
+        advanced_toggle = QToolButton()
+        advanced_toggle.setText("高级参数与缓存")
+        advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        advanced_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        advanced_toggle.setCheckable(True)
+        advanced_group = QWidget()
+        advanced = QFormLayout(advanced_group)
+        advanced.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        advanced.addRow("连接超时（秒）", self.connect_timeout)
+        advanced.addRow("总请求超时（秒）", self.request_timeout)
+        advanced.addRow("首包超时建议（秒）", self.first_chunk_timeout)
+        advanced.addRow("流空闲超时（秒）", self.idle_timeout)
+        advanced.addRow("输出上限", self.output_limit)
+        advanced.addRow("temperature", self.temperature)
+        advanced.addRow("top_p", self.top_p)
+        advanced.addRow(self.stream_check)
+        advanced.addRow(self.cache_check)
+        advanced.addRow(self.cache_disclosure)
+        advanced_group.hide()
+        advanced_toggle.toggled.connect(advanced_group.setVisible)
+        advanced_toggle.toggled.connect(
+            lambda opened: advanced_toggle.setArrowType(
+                Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow
+            )
+        )
 
         content = QWidget()
-        content.setLayout(form)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(2, 0, 4, 0)
+        content_layout.addWidget(connection)
+        content_layout.addWidget(model_group)
+        content_layout.addWidget(advanced_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        content_layout.addWidget(advanced_group)
+        content_layout.addWidget(assignment_group)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(content)
         splitter = QSplitter()
         splitter.addWidget(left)
         splitter.addWidget(scroll)
+        splitter.setChildrenCollapsible(False)
+        splitter.setSizes([210, 600])
         splitter.setStretchFactor(1, 1)
         layout = QVBoxLayout(self)
+        title = QLabel("模型提供商")
+        title.setProperty("uiRole", "pageTitle")
+        layout.addWidget(title)
         catalog_note = QLabel(
             "静态目录不联网更新、不会调用 /models。内置协议/端点/鉴权锁定；模型名可编辑。"
             "文档附件仍由 Amadeus 本地提取为文本，不代表供应商支持原生文件上传。"
             "Ollama、LM Studio 与 vLLM 仅提供回环地址模板；Amadeus 不安装、启动或管理本地模型服务。"
         )
         catalog_note.setWordWrap(True)
+        catalog_note.setProperty("uiRole", "description")
         if catalog.degraded:
             catalog_note.setText(
                 "内置提供商目录损坏，当前仅保留安全自定义恢复入口；已禁止使用损坏预设。"
             )
-        layout.addWidget(catalog_note)
+            layout.addWidget(catalog_note)
+        else:
+            content_layout.addWidget(catalog_note)
+        content_layout.addStretch(1)
         layout.addWidget(splitter, 1)
+        footer = QHBoxLayout()
+        footer.addWidget(self.status, 1)
+        footer.addWidget(self.save_button)
+        layout.addLayout(footer)
 
         self.profile_list.currentRowChanged.connect(self._on_profile_selected)
         self.add_button.clicked.connect(self._add_profile)
@@ -438,7 +509,7 @@ class ProviderSettingsPage(QWidget):
         self.profile_list.clear()
         for profile in self._profiles:
             roles = [
-                role.value
+                _ROLE_LABELS[role]
                 for role, profile_id in self._assignments.items()
                 if profile_id == profile.profile_id
             ]
@@ -455,11 +526,18 @@ class ProviderSettingsPage(QWidget):
                 if entry is not None and entry.cache_policy is CachePolicy.UPSTREAM_AUTO
                 else "缓存：关"
             )
-            item = QListWidgetItem(
-                f"{profile.display_name}\n{state} · {profile.protocol.value}"
-                f" · 测试 {tested}/{configured} · {cache_state}"
-                + (f" · {','.join(roles)}" if roles else "")
-            )
+            summary = f"{state} · 测试 {tested}/{configured}"
+            item = QListWidgetItem(f"{profile.display_name}\n{summary}")
+            details = [
+                profile.display_name,
+                summary,
+                _PROTOCOL_LABELS[profile.protocol],
+                cache_state,
+            ]
+            if roles:
+                details.append("已分配：" + "、".join(roles))
+            item.setToolTip("<br>".join(escape(line) for line in details))
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, "，".join(details))
             item.setData(Qt.ItemDataRole.UserRole, profile.profile_id)
             self.profile_list.addItem(item)
         self.profile_list.blockSignals(False)

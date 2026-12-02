@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QTextEdit
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtWidgets import QDialog, QLineEdit, QTextEdit
 
 from amadeus_desktop.local_data_service import ReminderListSnapshot
 from amadeus_desktop.storage_models import (
@@ -161,3 +161,31 @@ def test_unconfigured_chat_keeps_text_entry_for_local_reminders(qtbot) -> None:
 
     assert panel.input.isEnabled()
     assert "本地提醒仍可使用" in panel.provider_banner.text()
+
+
+def test_narrow_chat_card_fits_date_time_and_scrolls_to_reschedule(qtbot) -> None:
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    panel.resize_for_work_area(QRect(0, 0, 312, 458))
+    panel.show()
+    item = _commitment(status=TemporalCommitmentStatus.SURFACED)
+    bubble = panel.append_message("m", "assistant", "较长消息" * 120, temporal_commitment=item)
+    card = bubble.temporal_card
+    assert card is not None
+    qtbot.waitUntil(lambda: panel.scroll_area.verticalScrollBar().maximum() > 0)
+    qtbot.waitUntil(lambda: panel.scroll_area.horizontalScrollBar().maximum() == 0)
+    for editor in (card.due, card.time):
+        field = editor.findChild(QLineEdit)
+        assert field.contentsRect().width() >= field.fontMetrics().horizontalAdvance(editor.text())
+    assert card.save_button.width() >= card.save_button.sizeHint().width()
+
+    card.due.setDateTime(card.due.dateTime().addDays(1))
+    card.time.setTime(card.time.time().addSecs(60))
+    assert card.due.time() == card.time.time()
+    panel.scroll_area.ensureWidgetVisible(card.save_button)
+    viewport = panel.scroll_area.viewport()
+    center = card.save_button.mapTo(viewport, card.save_button.rect().center())
+    assert viewport.rect().contains(center)
+    with qtbot.waitSignal(panel.temporal_save_requested) as saved:
+        qtbot.mouseClick(card.save_button, Qt.MouseButton.LeftButton)
+    assert saved.args[0] == item.commitment_id

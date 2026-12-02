@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFormLayout,
+    QGroupBox,
     QLabel,
     QPushButton,
     QVBoxLayout,
@@ -34,6 +35,11 @@ class VisualSettingsPage(QWidget):
         self.screen_combo = QComboBox()
         self.window_combo = QComboBox()
         self.camera_combo = QComboBox()
+        for combo in (self.screen_combo, self.window_combo, self.camera_combo):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            combo.setMinimumContentsLength(16)
         self.refresh_button = QPushButton("刷新来源列表")
         self.refresh_button.clicked.connect(self.reload_sources)
         self.notice = QLabel(
@@ -41,28 +47,40 @@ class VisualSettingsPage(QWidget):
             "每次应用启动都保持关闭；必须在聊天面板中显式开始。"
         )
         self.notice.setWordWrap(True)
+        self.notice.setProperty("uiRole", "description")
         self.retention = QLabel(
             "用户文字/语音触发的实际画面最多随该轮保存一张；主动视觉分析帧不会进入历史或长期记忆。"
         )
         self.retention.setWordWrap(True)
+        self.retention.setProperty("uiRole", "description")
         self.status = QLabel()
         self.status.setWordWrap(True)
+        self.status.setProperty("uiRole", "status")
         self.save_button = QPushButton("保存视觉设置")
+        self.save_button.setProperty("variant", "primary")
         self.save_button.clicked.connect(self._save)
 
-        form = QFormLayout()
+        title = QLabel("屏幕与相机")
+        title.setProperty("uiRole", "pageTitle")
+        sources = QGroupBox("采集来源")
+        form = QFormLayout(sources)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.addRow("默认来源", self.preferred_source)
         form.addRow("屏幕", self.screen_combo)
         form.addRow("窗口", self.window_combo)
         form.addRow("相机", self.camera_combo)
+        form.addRow("", self.refresh_button)
+        sharing = QGroupBox("主动视觉与记录")
+        sharing_layout = QVBoxLayout(sharing)
+        sharing_layout.addWidget(self.active_vision)
+        sharing_layout.addWidget(self.retention)
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
-        layout.addWidget(self.refresh_button)
-        layout.addWidget(self.active_vision)
+        layout.addWidget(title)
         layout.addWidget(self.notice)
-        layout.addWidget(self.retention)
+        layout.addWidget(sources)
+        layout.addWidget(sharing)
         layout.addWidget(self.status)
-        layout.addWidget(self.save_button)
+        layout.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignRight)
         layout.addStretch(1)
         self.reload_sources()
         self._select(self.preferred_source, str(settings["preferred_source"]))

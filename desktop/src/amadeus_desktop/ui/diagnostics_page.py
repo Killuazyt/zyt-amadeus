@@ -90,12 +90,13 @@ class DiagnosticsPage(QWidget):
 
         heading = QLabel("诊断")
         heading.setObjectName("settingsPageHeading")
-        heading.setStyleSheet("font-size: 18px; font-weight: 650;")
+        heading.setProperty("uiRole", "pageTitle")
         explanation = QLabel(
             "这里只显示运行状态和有界错误类别，不显示 API 密钥、聊天、记忆、"
             "请求内容或私人角色资料。"
         )
         explanation.setWordWrap(True)
+        explanation.setProperty("uiRole", "description")
 
         self.version_value = _value_label("diagnosticsVersion")
         self.commit_value = _value_label("diagnosticsCommit")
@@ -135,10 +136,12 @@ class DiagnosticsPage(QWidget):
         provider_group.setLayout(provider_form)
 
         self.refresh_button = QPushButton("刷新诊断状态")
+        self.refresh_button.setProperty("variant", "primary")
         self.refresh_button.setObjectName("refreshDiagnostics")
         self.status_label = QLabel()
         self.status_label.setObjectName("diagnosticsStatus")
         self.status_label.setWordWrap(True)
+        self.status_label.setProperty("uiRole", "status")
 
         layout = QVBoxLayout(self)
         layout.addWidget(heading)

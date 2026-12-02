@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget
 
@@ -93,13 +94,17 @@ def test_escape_hides_without_destroying_embedded_pages(qtbot) -> None:
     assert window.shutdown()
 
 
-def test_tall_memory_form_scrolls_without_resizing_reminders(qtbot) -> None:
+@pytest.mark.parametrize(("width", "height"), [(900, 650), (680, 600)])
+def test_tall_memory_form_scrolls_without_resizing_reminders(qtbot, width, height) -> None:
     window = make_window(qtbot)
-    window.resize(900, 650)
+    window.memory_page.set_memories(
+        [{"memory_id": "sample", "memory_type": "preference", "content": "偏好温茶"}]
+    )
+    window.resize(width, height)
     window.show_and_activate("reminders")
     qtbot.waitUntil(window.isVisible)
     assert window.screen().availableGeometry().contains(window.frameGeometry())
-    assert window.height() <= 650
+    assert window.height() <= height
     original_size = window.size()
     window.show_page("memory")
     scroll = window.memory_page.scroll_area

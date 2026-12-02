@@ -44,9 +44,10 @@ class ProactivePage(QWidget):
 
         heading = QLabel("主动互动")
         heading.setObjectName("settingsPageHeading")
-        heading.setStyleSheet("font-size: 18px; font-weight: 650;")
+        heading.setProperty("uiRole", "pageTitle")
         explanation = QLabel("问候只在条件允许时显示为宠物旁短气泡，不抢焦点，也不会自动展开聊天。")
         explanation.setWordWrap(True)
+        explanation.setProperty("uiRole", "description")
 
         self.mode_combo = QComboBox()
         self.mode_combo.setObjectName("proactiveMode")
@@ -90,6 +91,7 @@ class ProactivePage(QWidget):
             "失败时回退到本地短句。"
         )
         paid_note.setWordWrap(True)
+        paid_note.setProperty("uiRole", "description")
         source_layout = QVBoxLayout()
         source_layout.addLayout(source_row)
         source_layout.addWidget(self.ai_greetings_enabled)
@@ -104,6 +106,7 @@ class ProactivePage(QWidget):
             "每条只主动展示一次，默认确认后 30 天过期。点击后才会在聊天中展开原文。"
         )
         contextual_note.setWordWrap(True)
+        contextual_note.setProperty("uiRole", "description")
         contextual_layout = QVBoxLayout()
         contextual_layout.addWidget(self.contextual_followups_enabled)
         contextual_layout.addWidget(contextual_note)
@@ -113,6 +116,7 @@ class ProactivePage(QWidget):
         self.status_label = QLabel()
         self.status_label.setObjectName("proactiveStatus")
         self.status_label.setWordWrap(True)
+        self.status_label.setProperty("uiRole", "status")
 
         layout = QVBoxLayout(self)
         layout.addWidget(heading)

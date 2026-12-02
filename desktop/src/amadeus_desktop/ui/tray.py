@@ -10,6 +10,8 @@ from PySide6.QtCore import QObject, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
+from amadeus_desktop.ui.theme import apply_surface_theme
+
 
 class NotificationSubmissionResult(StrEnum):
     SUBMITTED = "submitted"
@@ -82,6 +84,7 @@ class TrayController(QObject):
         self._closed = False
         self._notification_payload: object | None = None
         self._menu = QMenu()
+        apply_surface_theme(self._menu)
 
         # Product order is intentionally exact; do not insert separators or placeholders.
         self.toggle_action = self._menu.addAction("隐藏宠物")

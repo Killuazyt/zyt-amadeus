@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
@@ -351,13 +351,21 @@ def test_new_reminder_selection_and_filtered_refresh(qapp, qtbot, tmp_path) -> N
     try:
         qtbot.waitUntil(lambda: controller._data_initialized, timeout=5_000)
         controller.show_reminders_settings()
-        page.search.setText("absent")
+        qtbot.waitUntil(
+            lambda: page.empty_state.isVisible() and "还没有提醒" in page.empty_state.text()
+        )
+        qtbot.keyClicks(page.search, "absent")
+        qtbot.keyClick(page.search, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: "没有匹配的提醒" in page.empty_state.text())
         page.filter.setCurrentIndex(page.filter.findData("outstanding"))
         page.new_button.click()
         qtbot.waitUntil(lambda: page.selected_id is not None, timeout=5_000)
         assert page.search.text() == ""
         assert page.filter.currentData() == ""
         assert page.content.toPlainText() == "新提醒"
+        assert page.content.isVisible()
+        assert not page.empty_state.isVisible()
+        created_id = page.selected_id
 
         page.filter.setCurrentIndex(page.filter.findData("draft"))
         snapshots = []
@@ -366,6 +374,17 @@ def test_new_reminder_selection_and_filtered_refresh(qapp, qtbot, tmp_path) -> N
             controller.data_service.refresh_reminders()
         assert snapshots[-1].status == "draft"
         assert len(snapshots[-1].commitments) == 1
+
+        qtbot.keyClicks(page.search, "different")
+        qtbot.keyClick(page.search, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: page.empty_state.isVisible())
+        assert page.selected_id is None
+        assert not page.content.isVisible()
+        controller.show_reminders_settings(created_id)
+        qtbot.waitUntil(lambda: page.selected_id == created_id)
+        assert not page.search.text()
+        assert page.filter.currentData() == ""
+        assert page.content.isVisible()
     finally:
         controller.request_exit()
 

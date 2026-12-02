@@ -11,11 +11,16 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QFormLayout,
+    QFrame,
+    QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -67,16 +72,20 @@ class RemindersPage(QWidget):
         self._displayed_due_wall: datetime | None = None
 
         title = QLabel("提醒")
-        title.setStyleSheet("font-size: 18px; font-weight: 650;")
+        title.setProperty("uiRole", "pageTitle")
         description = QLabel(
             "一次性提醒和定时跟进完全在本地确认与调度。应用退出期间不会后台运行，"
             "错过的项目会在下次启动时聚合提示。"
         )
         description.setWordWrap(True)
+        description.setProperty("uiRole", "description")
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索提醒正文")
+        self.search.setAccessibleName("搜索提醒正文")
+        self.search.setClearButtonEnabled(True)
         self.filter = QComboBox()
+        self.filter.setAccessibleName("按提醒状态筛选")
         for label, value in (
             ("全部", ""),
             ("待确认", "draft"),
@@ -88,21 +97,31 @@ class RemindersPage(QWidget):
             self.filter.addItem(label, value)
         self.refresh_button = QPushButton("刷新")
         self.new_button = QPushButton("新建提醒")
+        self.new_button.setProperty("variant", "primary")
         self.export_button = QPushButton("导出 JSON…")
+        header = QHBoxLayout()
+        header.addWidget(title, 1)
+        header.addWidget(self.export_button)
+        header.addWidget(self.new_button)
         toolbar = QHBoxLayout()
         toolbar.addWidget(self.search, 1)
         toolbar.addWidget(self.filter)
         toolbar.addWidget(self.refresh_button)
-        toolbar.addWidget(self.new_button)
-        toolbar.addWidget(self.export_button)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(("类型", "状态", "内容", "时间", "来源", "更新时间"))
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setAccessibleName("提醒列表")
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.verticalHeader().hide()
-        self.table.horizontalHeader().setStretchLastSection(True)
+        table_header = self.table.horizontalHeader()
+        table_header.setMinimumSectionSize(60)
+        table_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        table_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
 
         self.kind = QComboBox()
         self.kind.addItem("精确提醒", TemporalCommitmentKind.REMINDER.value)
@@ -124,8 +143,8 @@ class RemindersPage(QWidget):
         self.source.setWordWrap(True)
 
         form = QFormLayout()
-        form.addRow("类型", self.kind)
         form.addRow("内容", self.content)
+        form.addRow("类型", self.kind)
         form.addRow("本地时间", self.due)
         form.addRow("隐私", self.show_content)
         self.history_button = QPushButton("版本历史…")
@@ -133,47 +152,66 @@ class RemindersPage(QWidget):
         version_row.addWidget(self.original_time, 1)
         version_row.addWidget(self.history_button)
         form.addRow("原确认时间", version_row)
-        form.addRow("来源", self.source)
 
         self.save_button = QPushButton("确认并安排")
+        self.save_button.setProperty("variant", "primary")
         self.complete_button = QPushButton("标记完成")
         self.snooze_button = QPushButton("稍后 10 分钟")
         self.cancel_button = QPushButton("取消")
         self.source_button = QPushButton("跳转来源")
+        source_row = QHBoxLayout()
+        source_row.addWidget(self.source, 1)
+        source_row.addWidget(self.source_button)
+        form.addRow("来源", source_row)
         self.delete_button = QPushButton("永久删除")
+        self.delete_button.setProperty("variant", "danger")
         actions = QHBoxLayout()
         for button in (
             self.save_button,
             self.complete_button,
             self.snooze_button,
             self.cancel_button,
-            self.source_button,
-            self.delete_button,
         ):
             actions.addWidget(button)
         actions.addStretch(1)
+        actions.addWidget(self.delete_button)
 
-        detail = QWidget()
+        detail = QGroupBox("提醒详情")
+        fields = QWidget()
+        fields.setLayout(form)
+
+        detail_scroll = QScrollArea()
+        detail_scroll.setWidgetResizable(True)
+        detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        detail_scroll.setWidget(fields)
         detail_layout = QVBoxLayout(detail)
-        detail_layout.setContentsMargins(0, 0, 0, 0)
-        detail_layout.addLayout(form)
+        detail_layout.addWidget(detail_scroll, 1)
         detail_layout.addLayout(actions)
-        detail_layout.addStretch(1)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.table)
         splitter.addWidget(detail)
+        splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(1, 4)
+
+        self.empty_state = QLabel()
+        self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_state.setWordWrap(True)
+        self.empty_state.setProperty("uiRole", "description")
+        self.results = QStackedWidget()
+        self.results.addWidget(splitter)
+        self.results.addWidget(self.empty_state)
 
         self.status = QLabel("提醒数据正在初始化…")
         self.status.setWordWrap(True)
+        self.status.setProperty("uiRole", "status")
 
         layout = QVBoxLayout(self)
-        layout.addWidget(title)
+        layout.addLayout(header)
         layout.addWidget(description)
         layout.addLayout(toolbar)
-        layout.addWidget(splitter, 1)
+        layout.addWidget(self.results, 1)
         layout.addWidget(self.status)
 
         self.refresh_button.clicked.connect(self._request_refresh)
@@ -235,13 +273,19 @@ class RemindersPage(QWidget):
                     self.table.setItem(row, column, item)
                 if commitment.commitment_id == previous:
                     self.table.selectRow(row)
-            self.table.resizeColumnsToContents()
             if self.table.currentRow() < 0 and self.table.rowCount():
                 self.table.selectRow(0)
         if not self.table.rowCount():
             self._selected_id = None
             self._clear_detail()
+            self.empty_state.setText(
+                "没有匹配的提醒。可以更改筛选条件或搜索词。"
+                if value.query or value.status
+                else "还没有提醒。点击“新建提醒”安排第一项。"
+            )
+            self.results.setCurrentWidget(self.empty_state)
         else:
+            self.results.setCurrentIndex(0)
             self._selection_changed(previous=old)
         self.set_status(
             f"共 {len(value.commitments)} 项；其中 {value.outstanding_count} 项已到期待处理。"
@@ -273,7 +317,10 @@ class RemindersPage(QWidget):
 
     def set_status(self, text: str, *, error: bool = False) -> None:
         self.status.setText(str(text))
-        self.status.setStyleSheet("color: #b91c1c;" if error else "color: #475569;")
+        if self.status.property("error") != error:
+            self.status.setProperty("error", error)
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
 
     def _request_refresh(self, *_args: object) -> None:
         self.refresh_requested.emit(self.search.text(), str(self.filter.currentData() or ""))

@@ -43,12 +43,13 @@ class PersonaPage(QWidget):
 
         heading = QLabel("角色")
         heading.setObjectName("settingsPageHeading")
-        heading.setStyleSheet("font-size: 18px; font-weight: 650;")
+        heading.setProperty("uiRole", "pageTitle")
         explanation = QLabel(
             "MVP 固定使用一个现实陪伴角色。角色资料与用户记忆分开保存，"
             "导入资料不会被记作用户说过的话。"
         )
         explanation.setWordWrap(True)
+        explanation.setProperty("uiRole", "description")
 
         self.name_value = QLabel("牧濑红莉栖")
         self.name_value.setObjectName("personaNameValue")
@@ -69,6 +70,7 @@ class PersonaPage(QWidget):
         self.follow_user_language.setObjectName("followUserLanguage")
         language_note = QLabel("关闭后仍使用简体中文界面；此开关只影响角色回答语言。")
         language_note.setWordWrap(True)
+        language_note.setProperty("uiRole", "description")
         language_layout = QVBoxLayout()
         language_layout.addWidget(self.follow_user_language)
         language_layout.addWidget(language_note)
@@ -79,6 +81,7 @@ class PersonaPage(QWidget):
         self.index_status_value.setObjectName("personaIndexStatus")
         self.index_status_value.setWordWrap(True)
         self.import_button = QPushButton("导入本地 JSONL…")
+        self.import_button.setProperty("variant", "primary")
         self.import_button.setObjectName("importPersonaKnowledge")
         self.rebuild_index_button = QPushButton("重新构建角色索引")
         self.rebuild_index_button.setObjectName("rebuildPersonaIndex")
@@ -90,6 +93,7 @@ class PersonaPage(QWidget):
             "仅接受严格校验的 UTF-8 JSONL。原始角色资料保留在本机，不会进入公开构建。"
         )
         local_note.setWordWrap(True)
+        local_note.setProperty("uiRole", "description")
         knowledge_layout = QVBoxLayout()
         knowledge_layout.addWidget(self.index_status_value)
         knowledge_layout.addLayout(actions)
@@ -100,6 +104,7 @@ class PersonaPage(QWidget):
         self.status_label = QLabel()
         self.status_label.setObjectName("personaStatus")
         self.status_label.setWordWrap(True)
+        self.status_label.setProperty("uiRole", "status")
 
         layout = QVBoxLayout(self)
         layout.addWidget(heading)

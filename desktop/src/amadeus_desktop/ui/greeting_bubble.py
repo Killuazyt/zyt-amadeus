@@ -5,17 +5,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPalette, QPen
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from amadeus_desktop.proactive import GREETING_BUBBLE_TIMEOUT_MS
+from amadeus_desktop.ui.theme import high_contrast
 
 _TAIL_WIDTH = 11
-_HORIZONTAL_PADDING = 14
-_VERTICAL_PADDING = 10
+_HORIZONTAL_PADDING = 16
+_VERTICAL_PADDING = 11
 _CORNER_RADIUS = 12.0
-_BUBBLE_FILL = QColor("#f8fafc")
-_BUBBLE_BORDER = QColor("#64748b")
+_BUBBLE_FILL = QColor("#24333f")
+_BUBBLE_BORDER = QColor("#5d6d78")
 
 
 class GreetingBubble(QWidget):
@@ -31,11 +32,11 @@ class GreetingBubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet("#greetingText { color: #0f172a; font-size: 14px; }")
         self._tail_side = "left"
         self._tail_center_y = 0.0
         self.label = QLabel()
         self.label.setObjectName("greetingText")
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setWordWrap(True)
         self.label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self.label.setMaximumWidth(280)
@@ -78,6 +79,9 @@ class GreetingBubble(QWidget):
             raise ValueError("greeting timeout must be positive")
         self._timer.stop()
         self._dismissed_emitted = False
+        self.label.setStyleSheet(
+            "" if high_contrast() else "color: #fffaf5; font-size: 14px; background: transparent;"
+        )
         self.label.setText(normalized)
         self.adjustSize()
         position = _bubble_position(
@@ -121,8 +125,12 @@ class GreetingBubble(QWidget):
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(_BUBBLE_BORDER, 1.25))
-        painter.setBrush(_BUBBLE_FILL)
+        if high_contrast():
+            painter.setPen(QPen(self.palette().color(QPalette.ColorRole.WindowText), 1.25))
+            painter.setBrush(self.palette().color(QPalette.ColorRole.Window))
+        else:
+            painter.setPen(QPen(_BUBBLE_BORDER, 1.25))
+            painter.setBrush(_BUBBLE_FILL)
         painter.drawPath(self._bubble_path())
 
     def _apply_content_margins(self) -> None:

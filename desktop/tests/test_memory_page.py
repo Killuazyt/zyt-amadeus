@@ -46,6 +46,37 @@ def sample_memory(*, archived: bool = False) -> MemoryView:
     )
 
 
+def test_empty_and_filtered_memory_views_only_show_actions_for_a_selection(qtbot) -> None:
+    page = make_page(qtbot)
+    page.show()
+    assert page.empty_state.isVisible()
+    assert "事实层暂无记录" in page.empty_state.text()
+    assert not page.detail.isVisible()
+    assert page.export_button.isVisible()
+    assert page.enabled_check.isVisible()
+
+    page.set_memories([sample_memory()])
+    assert page.detail.isVisible()
+    assert page.save_edit_button.isEnabled()
+    assert not page.empty_state.isVisible()
+    assert not page.sources_group.isVisible()
+    assert not page.version_row.isVisible()
+    assert not page.keep_conflict_button.isVisible()
+    page.memory_table.clearSelection()
+    assert not page.detail.isVisible()
+    assert page.memory_table.isVisible()
+    assert "选择" in page.empty_state.text()
+    page.memory_table.selectRow(0)
+    assert page.detail.isVisible()
+
+    page.search_edit.setText("不存在")
+    page.set_memories([])
+    assert page.empty_state.isVisible()
+    assert "事实层没有匹配的记录" in page.empty_state.text()
+    assert not page.detail.isVisible()
+    assert not page.memory_table.isVisible()
+
+
 def test_enabled_and_search_signals_only_reflect_user_actions(qtbot) -> None:
     page = make_page(qtbot)
     enabled: list[bool] = []

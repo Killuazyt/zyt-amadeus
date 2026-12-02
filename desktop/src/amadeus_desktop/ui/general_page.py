@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFormLayout,
@@ -27,13 +27,11 @@ class GeneralSettingsPage(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         title = QLabel("常规")
-        title.setStyleSheet("font-size: 18px; font-weight: 650;")
-        summary = QLabel("控制日常启动、窗口行为和本机数据。")
-        summary.setWordWrap(True)
+        title.setProperty("uiRole", "pageTitle")
 
         self.launch_at_login = QCheckBox("登录 Windows 后启动 Amadeus")
         self.always_on_top = QCheckBox("桌宠、聊天和问候气泡始终置顶")
-        behavior = QGroupBox("启动与窗口")
+        behavior = QGroupBox("应用偏好")
         behavior_layout = QVBoxLayout(behavior)
         behavior_layout.addWidget(self.launch_at_login)
         behavior_layout.addWidget(self.always_on_top)
@@ -42,8 +40,7 @@ class GeneralSettingsPage(QWidget):
         language.setObjectName("languageValue")
         language_form = QFormLayout()
         language_form.addRow("界面语言", language)
-        language_group = QGroupBox("界面")
-        language_group.setLayout(language_form)
+        behavior_layout.addLayout(language_form)
 
         self.open_data_button = QPushButton("打开数据目录")
         self.open_logs_button = QPushButton("打开日志目录")
@@ -53,18 +50,31 @@ class GeneralSettingsPage(QWidget):
         self.log_path_value = QLabel()
         self.log_path_value.setObjectName("logPathValue")
         self.log_path_value.setWordWrap(True)
-        directory_paths = QFormLayout()
-        directory_paths.addRow("数据目录", self.data_path_value)
-        directory_paths.addRow("日志目录", self.log_path_value)
-        directory_buttons = QHBoxLayout()
-        directory_buttons.addWidget(self.open_data_button)
-        directory_buttons.addWidget(self.open_logs_button)
-        directory_buttons.addStretch(1)
+        directories = QGroupBox("本机目录")
+        directory_layout = QVBoxLayout(directories)
+        for name, value, button in (
+            ("数据目录", self.data_path_value, self.open_data_button),
+            ("日志目录", self.log_path_value, self.open_logs_button),
+        ):
+            label = QLabel(name)
+            label.setBuddy(button)
+            title_and_path = QVBoxLayout()
+            title_and_path.setSpacing(2)
+            title_and_path.addWidget(label)
+            value.setProperty("uiRole", "description")
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            title_and_path.addWidget(value)
+            row = QHBoxLayout()
+            row.addLayout(title_and_path, 1)
+            row.addWidget(button)
+            directory_layout.addLayout(row)
 
         self.backup_button = QPushButton("创建备份…")
+        self.backup_button.setProperty("variant", "primary")
         self.restore_button = QPushButton("从备份恢复…")
         self.factory_reset_button = QPushButton("清除全部本地数据…")
         self.factory_reset_button.setObjectName("factoryResetButton")
+        self.factory_reset_button.setProperty("variant", "danger")
         data_buttons = QHBoxLayout()
         data_buttons.addWidget(self.backup_button)
         data_buttons.addWidget(self.restore_button)
@@ -76,18 +86,16 @@ class GeneralSettingsPage(QWidget):
             "日志、模型缓存、导入宠物或原始角色资料。"
         )
         privacy.setWordWrap(True)
-        data_group = QGroupBox("本地数据")
+        privacy.setProperty("uiRole", "description")
+        data_group = QGroupBox("备份与恢复")
         data_layout = QVBoxLayout(data_group)
-        data_layout.addLayout(directory_paths)
-        data_layout.addLayout(directory_buttons)
-        data_layout.addLayout(data_buttons)
         data_layout.addWidget(privacy)
+        data_layout.addLayout(data_buttons)
 
         layout = QVBoxLayout(self)
         layout.addWidget(title)
-        layout.addWidget(summary)
         layout.addWidget(behavior)
-        layout.addWidget(language_group)
+        layout.addWidget(directories)
         layout.addWidget(data_group)
         layout.addStretch(1)
 

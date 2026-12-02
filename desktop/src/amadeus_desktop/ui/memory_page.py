@@ -195,17 +195,20 @@ class MemoryPage(QWidget):
 
         heading = QLabel("长期记忆")
         heading.setObjectName("settingsPageHeading")
+        heading.setProperty("uiRole", "pageTitle")
         explanation = QLabel(
             "这里只显示从用户消息提炼的本地记忆。编辑会创建用户优先的新版本；"
             "删除记忆不会删除原始聊天。"
         )
         explanation.setWordWrap(True)
+        explanation.setProperty("uiRole", "description")
 
         self.enabled_check = QCheckBox("启用长期记忆提炼与召回")
         self.enabled_check.setChecked(True)
         self.enabled_notice = QLabel()
         self.enabled_notice.setObjectName("memoryEnabledNotice")
         self.enabled_notice.setWordWrap(True)
+        self.enabled_notice.setProperty("uiRole", "description")
 
         enabled_row = QHBoxLayout()
         enabled_row.addWidget(self.enabled_check)
@@ -218,6 +221,7 @@ class MemoryPage(QWidget):
             "关闭后暂停深层派生与召回；事实、近期和角色资料不受影响。"
         )
         self.deep_enabled_notice.setWordWrap(True)
+        self.deep_enabled_notice.setProperty("uiRole", "description")
         deep_enabled_row = QHBoxLayout()
         deep_enabled_row.addWidget(self.deep_enabled_check)
         deep_enabled_row.addWidget(self.deep_enabled_notice, 1)
@@ -248,6 +252,7 @@ class MemoryPage(QWidget):
         self.backup_button = QPushButton("备份数据库…")
         self.backup_button.setObjectName("backupMemoryDatabase")
         self.clear_all_button = QPushButton("清空全部记忆…")
+        self.clear_all_button.setProperty("variant", "danger")
         self.clear_all_button.setObjectName("clearAllMemories")
         data_actions = QHBoxLayout()
         data_actions.addWidget(self.export_button)
@@ -261,6 +266,7 @@ class MemoryPage(QWidget):
         self.search_edit.setObjectName("memorySearch")
         self.search_edit.setAccessibleName("搜索长期记忆")
         self.search_edit.setPlaceholderText("搜索记忆内容或主题")
+        self.search_edit.setClearButtonEnabled(True)
         self.type_combo = QComboBox()
         self.type_combo.setObjectName("memoryTypeFilter")
         for label, value in (
@@ -309,15 +315,17 @@ class MemoryPage(QWidget):
             self.layer_combo.addItem(label, value)
         self.layer_combo.setCurrentIndex(2)
 
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.layer_combo)
+        search_row.addWidget(self.search_edit, 1)
+        search_row.addWidget(self.search_button)
+        search_row.addWidget(self.refresh_button)
         filters = QHBoxLayout()
-        filters.addWidget(self.layer_combo)
-        filters.addWidget(self.search_edit, 1)
         filters.addWidget(self.type_combo)
         filters.addWidget(self.status_combo)
         filters.addWidget(self.pinned_combo)
         filters.addWidget(self.sort_combo)
-        filters.addWidget(self.search_button)
-        filters.addWidget(self.refresh_button)
+        filters.addStretch(1)
 
         self.memory_table = QTableWidget(0, 8)
         self.memory_table.setObjectName("memoryTable")
@@ -329,6 +337,9 @@ class MemoryPage(QWidget):
         self.memory_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.memory_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.memory_table.setAlternatingRowColors(True)
+        self.memory_table.setShowGrid(False)
+        self.memory_table.setMinimumHeight(160)
+        self.memory_table.verticalHeader().setDefaultSectionSize(34)
         self.memory_table.setWordWrap(True)
         self.memory_table.verticalHeader().setVisible(False)
         self.memory_table.horizontalHeader().setStretchLastSection(False)
@@ -336,9 +347,11 @@ class MemoryPage(QWidget):
 
         self.detail_title_label = QLabel("请选择一条记忆")
         self.detail_title_label.setObjectName("memoryDetailTitle")
+        self.detail_title_label.setProperty("uiRole", "sectionTitle")
         self.detail_meta_label = QLabel()
         self.detail_meta_label.setObjectName("memoryDetailMeta")
         self.detail_meta_label.setWordWrap(True)
+        self.detail_meta_label.setProperty("uiRole", "description")
         self.detail_edit = QPlainTextEdit()
         self.detail_edit.setObjectName("memoryContentEditor")
         self.detail_edit.setAccessibleName("记忆内容编辑器")
@@ -350,10 +363,12 @@ class MemoryPage(QWidget):
         self.cue_topic_edit.setVisible(False)
 
         self.save_edit_button = QPushButton("保存修改")
+        self.save_edit_button.setProperty("variant", "primary")
         self.pin_button = QPushButton("置顶")
         self.archive_button = QPushButton("归档")
         self.restore_button = QPushButton("恢复")
         self.delete_button = QPushButton("永久删除")
+        self.delete_button.setProperty("variant", "danger")
         self.confirm_button = QPushButton("确认")
         self.deny_button = QPushButton("否认")
         self.rollback_combo = QComboBox()
@@ -379,12 +394,15 @@ class MemoryPage(QWidget):
         memory_actions.addWidget(self.deny_button)
         memory_actions.addWidget(self.resolve_cue_button)
         memory_actions.addWidget(self.open_cue_button)
-        memory_actions.addWidget(self.keep_cue_check)
-        memory_actions.addWidget(self.memory_authorization_check)
         memory_actions.addStretch(1)
         memory_actions.addWidget(self.delete_button)
+        permissions = QHBoxLayout()
+        permissions.addWidget(self.keep_cue_check)
+        permissions.addWidget(self.memory_authorization_check)
 
-        version_actions = QHBoxLayout()
+        self.version_row = QWidget()
+        version_actions = QHBoxLayout(self.version_row)
+        version_actions.setContentsMargins(0, 0, 0, 0)
         version_actions.addWidget(QLabel("版本历史"))
         version_actions.addWidget(self.rollback_combo, 1)
         version_actions.addWidget(self.rollback_button)
@@ -424,25 +442,30 @@ class MemoryPage(QWidget):
         sources_layout.addWidget(self.source_preview)
         sources_layout.addLayout(source_actions)
 
-        detail = QWidget()
-        detail_layout = QVBoxLayout(detail)
-        detail_layout.setContentsMargins(8, 0, 0, 0)
+        self.detail = QWidget()
+        detail_layout = QVBoxLayout(self.detail)
+        detail_layout.setContentsMargins(0, 8, 0, 0)
         detail_layout.addWidget(self.detail_title_label)
         detail_layout.addWidget(self.detail_meta_label)
         detail_layout.addWidget(self.cue_topic_edit)
         detail_layout.addWidget(self.detail_edit)
         detail_layout.addLayout(memory_actions)
-        detail_layout.addLayout(version_actions)
+        detail_layout.addLayout(permissions)
+        detail_layout.addWidget(self.version_row)
         detail_layout.addWidget(self.conflict_notice)
         detail_layout.addLayout(conflict_actions)
         detail_layout.addWidget(self.sources_group, 1)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setObjectName("memorySplitter")
-        splitter.addWidget(self.memory_table)
-        splitter.addWidget(detail)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        self.inspector = QSplitter(Qt.Orientation.Vertical)
+        self.inspector.setObjectName("memorySplitter")
+        self.inspector.addWidget(self.memory_table)
+        self.inspector.addWidget(self.detail)
+        self.inspector.setChildrenCollapsible(False)
+        self.empty_state = QLabel()
+        self.empty_state.setProperty("uiRole", "description")
+        self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_state.setMinimumHeight(92)
+        self.empty_state.setWordWrap(True)
 
         self.failed_task_view = QTreeWidget()
         self.failed_task_view.setObjectName("failedMemoryTasks")
@@ -461,6 +484,7 @@ class MemoryPage(QWidget):
         self.status_label = QLabel()
         self.status_label.setObjectName("memoryStatus")
         self.status_label.setWordWrap(True)
+        self.status_label.setProperty("uiRole", "status")
 
         # Keep the memory inspector's tall form reachable without imposing its
         # height on sibling pages of the settings window.
@@ -468,14 +492,16 @@ class MemoryPage(QWidget):
         layout = QVBoxLayout(content)
         layout.addWidget(heading)
         layout.addWidget(explanation)
+        layout.addLayout(search_row)
+        layout.addLayout(filters)
+        layout.addWidget(self.inspector, 1)
+        layout.addWidget(self.empty_state)
+        layout.addWidget(self.status_label)
         layout.addLayout(enabled_row)
         layout.addLayout(deep_enabled_row)
         layout.addWidget(retrieval_group)
         layout.addWidget(data_group)
-        layout.addLayout(filters)
-        layout.addWidget(splitter, 1)
         layout.addWidget(failed_group)
-        layout.addWidget(self.status_label)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
@@ -1111,7 +1137,25 @@ class MemoryPage(QWidget):
         memory_id = self.current_memory_id
         memory = self._memories.get(memory_id or "")
         enabled = memory is not None
+        self.inspector.setVisible(bool(self._memories))
+        self.detail.setVisible(enabled)
+        self.empty_state.setVisible(not enabled)
         if memory is None:
+            layer = self.layer_combo.currentText()
+            filtered = (
+                self.search_edit.text().strip()
+                or (
+                    self.current_layer == "fact"
+                    and (self.type_combo.currentData() or self.pinned_filter is not None)
+                )
+                or (self.current_layer in {"fact", "cue"} and self.status_combo.currentData())
+            )
+            if self._memories:
+                self.empty_state.setText("选择一条记录可查看详情。")
+            elif filtered:
+                self.empty_state.setText(f"{layer}没有匹配的记录，可调整搜索词或筛选条件。")
+            else:
+                self.empty_state.setText(f"{layer}暂无记录。")
             self.detail_title_label.setText("请选择一条记忆")
             self.detail_meta_label.clear()
             self.detail_edit.clear()
@@ -1157,11 +1201,12 @@ class MemoryPage(QWidget):
         derived = layer in {"reflection", "persona"}
         self.detail_edit.setReadOnly(not editable or (cue_layer and not cue_proposed))
         self.detail_edit.setEnabled(enabled)
-        self.save_edit_button.setVisible(not cue_layer)
+        self.save_edit_button.setVisible(editable and not cue_layer)
         self.save_edit_button.setEnabled(editable and not cue_layer)
-        self.pin_button.setVisible(not cue_layer)
+        self.pin_button.setVisible(editable and not cue_layer)
         self.pin_button.setEnabled(editable and not cue_layer)
         self.delete_button.setEnabled(editable or cue_layer)
+        self.delete_button.setVisible(editable or cue_layer)
         self.confirm_button.setEnabled(derived or cue_proposed)
         self.deny_button.setEnabled(
             derived or memory["status"] in {"proposed", "active", "surfaced"}
@@ -1243,6 +1288,7 @@ class MemoryPage(QWidget):
         self.conflict_notice.setText(
             "检测到未解决冲突：该项及派生项已停止召回。" if conflict else ""
         )
+        self.conflict_notice.setVisible(conflict is not None)
         conflict_enabled = conflict is not None and layer == "fact"
         for widget in (
             self.keep_conflict_button,
@@ -1254,6 +1300,7 @@ class MemoryPage(QWidget):
 
     def _render_sources(self, layer: str, memory_id: str) -> None:
         sources = self._sources_by_memory.get(f"{layer}:{memory_id}", [])
+        self.sources_group.setVisible(bool(sources))
         with QSignalBlocker(self.source_list):
             self.source_list.clear()
             for source in sources:
@@ -1291,6 +1338,7 @@ class MemoryPage(QWidget):
 
     def _render_versions(self, layer: str, memory_id: str) -> None:
         versions = self._versions_by_memory.get(f"{layer}:{memory_id}", [])
+        self.version_row.setVisible(bool(versions))
         current_version = self._memories.get(memory_id, {}).get("version_id", "")
         with QSignalBlocker(self.rollback_combo):
             self.rollback_combo.clear()

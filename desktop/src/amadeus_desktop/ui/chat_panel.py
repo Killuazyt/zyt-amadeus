@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDateTimeEdit,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -54,6 +55,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOption,
     QTextEdit,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -68,6 +70,8 @@ from amadeus_desktop.storage_models import (
 )
 from amadeus_desktop.temporal_commitments import TemporalDraftSpec
 from amadeus_desktop.temporal_parser import resolve_system_wall_time
+from amadeus_desktop.ui.theme import apply_surface_theme
+from amadeus_desktop.ui.tray import create_app_icon
 
 _ACTIVE_STATES = {"sending", "waiting_first_chunk", "streaming"}
 _STATE_PRESENTATION = {
@@ -111,6 +115,7 @@ class ReminderConfirmationCard(QFrame):
         self.setObjectName("reminderConfirmationCard")
 
         self.kind = QComboBox()
+        self.kind.setAccessibleName("提醒类型")
         self.kind.addItem("精确提醒", TemporalCommitmentKind.REMINDER.value)
         self.kind.addItem("定时跟进", TemporalCommitmentKind.SCHEDULED_FOLLOWUP.value)
         self.kind.setCurrentIndex(max(0, self.kind.findData(version.kind.value)))
@@ -119,9 +124,10 @@ class ReminderConfirmationCard(QFrame):
         self.content.setMaximumHeight(74)
         self.content.setPlaceholderText("提醒内容，最多 500 字")
         self.due = QDateTimeEdit()
+        self.due.setAccessibleName("提醒日期")
         self.due.setTimeZone(QTimeZone.utc())
         self.due.setCalendarPopup(True)
-        self.due.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        self.due.setDisplayFormat("yyyy-MM-dd")
         self._version = version
         self._displayed_wall: datetime | None = None
         if version.due_at_utc is None:
@@ -139,19 +145,27 @@ class ReminderConfirmationCard(QFrame):
                     QTimeZone.utc(),
                 )
             )
-        self.show_content = QCheckBox("允许仅此单项的系统通知显示正文")
+        self.time = QTimeEdit(self.due.time())
+        self.time.setAccessibleName("提醒的本地时间")
+        self.time.setDisplayFormat("HH:mm:ss")
+        self.due.timeChanged.connect(self.time.setTime)
+        self.time.timeChanged.connect(self._set_wall_time)
+        self.show_content = QCheckBox("仅此条通知显示正文")
+        self.show_content.setToolTip("仅允许当前提醒在系统通知中显示正文")
         self.show_content.setChecked(version.show_content)
         self.timezone = QLabel(_temporal_timezone_text(commitment))
         self.timezone.setObjectName("reminderCardTimezone")
         self.timezone.setWordWrap(True)
         self.state = QLabel(f"状态：{_temporal_status_text(commitment.status)}")
         self.state.setObjectName("reminderCardState")
+        self.state.setWordWrap(True)
 
         self.save_button = QPushButton(
             "确认并安排"
             if commitment.status is TemporalCommitmentStatus.DRAFT
             else "保存并重新安排"
         )
+        self.save_button.setProperty("variant", "primary")
         self.cancel_button = QPushButton("取消")
         self.open_button = QPushButton("打开提醒页")
         self.save_button.clicked.connect(self._save)
@@ -159,30 +173,39 @@ class ReminderConfirmationCard(QFrame):
         self.open_button.clicked.connect(lambda: self.open_requested.emit(self.commitment_id))
 
         editable = not terminal
-        for control in (self.kind, self.content, self.due, self.show_content):
+        for control in (self.kind, self.content, self.due, self.time, self.show_content):
             control.setEnabled(editable)
         self.save_button.setEnabled(editable)
         self.cancel_button.setEnabled(editable)
 
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        top.addWidget(self.kind)
-        top.addWidget(self.due, 1)
+        schedule = QFormLayout()
+        schedule.setContentsMargins(0, 0, 0, 0)
+        schedule.setHorizontalSpacing(5)
+        schedule.setVerticalSpacing(4)
+        schedule.addRow("类型", self.kind)
+        schedule.addRow("日期", self.due)
+        schedule.addRow("时间", self.time)
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
-        actions.addWidget(self.save_button)
         actions.addWidget(self.cancel_button)
         actions.addWidget(self.open_button)
         actions.addStretch(1)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(5)
-        layout.addLayout(top)
+        layout.addLayout(schedule)
         layout.addWidget(self.content)
         layout.addWidget(self.show_content)
         layout.addWidget(self.timezone)
         layout.addWidget(self.state)
+        layout.addWidget(self.save_button)
         layout.addLayout(actions)
+
+    def _set_wall_time(self, value: QTime) -> None:
+        self.due.setTime(value)
+        # The date control may clamp a time on the earliest selectable day.
+        with QSignalBlocker(self.time):
+            self.time.setTime(self.due.time())
 
     def _save(self) -> None:
         content = self.content.toPlainText().strip()
@@ -291,6 +314,7 @@ class MessageBubble(QFrame):
         self.role = role
         self.retry_id = retry_id or message_id
         self._text = text
+        self._available_width = 0
         self._retryable = retryable
         self._attachments = tuple(attachments)
         self._attachment_root = attachment_root
@@ -322,7 +346,9 @@ class MessageBubble(QFrame):
 
         self.status_label = QLabel()
         self.status_label.setObjectName("messageStatus")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.status_label.setWordWrap(True)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
 
         self.attachment_container = QWidget()
         self.attachment_container.setObjectName("messageAttachments")
@@ -344,16 +370,22 @@ class MessageBubble(QFrame):
         )
         self.source_button.clicked.connect(self._emit_companion_cue)
 
-        footer = QHBoxLayout()
+        self.message_actions = QWidget()
+        footer = QHBoxLayout(self.message_actions)
         footer.setContentsMargins(0, 0, 0, 0)
-        footer.addWidget(self.status_label, 1)
         footer.addWidget(self.source_button, 0)
         footer.addWidget(self.retry_button, 0)
+        footer.addStretch(1)
+
+        heading = QHBoxLayout()
+        heading.addWidget(role_label)
+        heading.addStretch(1)
+        heading.addWidget(self.status_label)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(5)
-        layout.addWidget(role_label)
+        layout.addLayout(heading)
         layout.addWidget(self.attachment_container)
         layout.addWidget(self.text_view)
         self.temporal_card: ReminderConfirmationCard | None = None
@@ -363,7 +395,7 @@ class MessageBubble(QFrame):
             self.temporal_card.cancel_requested.connect(self.temporal_cancel_requested.emit)
             self.temporal_card.open_requested.connect(self.temporal_open_requested.emit)
             layout.addWidget(self.temporal_card)
-        layout.addLayout(footer)
+        layout.addWidget(self.message_actions)
 
         self.set_attachments(self._attachments)
         self.set_message(text, status=status, retryable=retryable)
@@ -386,10 +418,11 @@ class MessageBubble(QFrame):
         self.text_view.setPlainText(text or "…")
         presentation = _status_text(status)
         self.status_label.setText(presentation)
-        self.status_label.setVisible(bool(presentation))
+        self.status_label.setVisible(presentation not in {"", "已完成", "回复完成"})
         self._retryable = retryable
         self.retry_button.setVisible(retryable)
-        self._update_text_height()
+        self.message_actions.setVisible(retryable or not self.source_button.isHidden())
+        self.set_bubble_width(self._available_width)
 
     def set_retry_enabled(self, enabled: bool) -> None:
         self.retry_button.setEnabled(self._retryable and enabled)
@@ -432,11 +465,12 @@ class MessageBubble(QFrame):
                 f"{' · 已截断' if attachment.text_truncated else ''}"
             )
             label.setObjectName("attachmentMetadata")
+            label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             row_layout.addWidget(label, 1)
             self.attachment_layout.addWidget(row)
         self.attachment_container.setVisible(bool(self._attachments))
-        self._update_text_height()
+        self.set_bubble_width(self._available_width)
 
     def _attachment_pixmap(self, attachment: AttachmentSnapshot) -> QPixmap | None:
         if self._attachment_root is None:
@@ -462,6 +496,19 @@ class MessageBubble(QFrame):
         return QPixmap.fromImage(image)
 
     def set_bubble_width(self, width: int) -> None:
+        self._available_width = width
+        if self.temporal_card is None:
+            width -= 18
+        if (
+            self.role == "user"
+            and not self._attachments
+            and self.status_label.isHidden()
+            and len(self._text) <= 64
+        ):
+            lines = self._text.splitlines() or [""]
+            metrics = self.text_view.fontMetrics()
+            content_width = max(metrics.horizontalAdvance(line) for line in lines)
+            width = min(width, content_width + 28)
         self.setFixedWidth(max(120, width))
         self._update_text_height()
 
@@ -525,6 +572,7 @@ class ChatPanel(QWidget):
         self._voice_available = False
         self._hands_free_available = False
         self._voice_state = "off"
+        self._voice_notice = False
         self._visual_active = False
         self._privacy_mode = False
         self._messages: dict[str, MessageBubble] = {}
@@ -548,11 +596,20 @@ class ChatPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAcceptDrops(True)
         self.resize(380, 560)
-        self.setStyleSheet(_PANEL_STYLESHEET)
+        apply_surface_theme(self, _PANEL_STYLESHEET)
 
+        header_frame = QFrame()
+        header_frame.setObjectName("chatHeader")
+        portrait = QLabel()
+        portrait.setObjectName("chatPortrait")
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon = create_app_icon()
+        portrait.setPixmap(icon.pixmap(QSize(38, 38), self.devicePixelRatioF()))
+        portrait.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title = QLabel("Amadeus")
         title.setObjectName("panelTitle")
-        self.configure_button = QPushButton("模型设置")
+        self.configure_button = QPushButton("模型")
         self.configure_button.setObjectName("configureButton")
         self.configure_button.setAccessibleName("打开对话模型设置")
         self.configure_button.setAutoDefault(False)
@@ -563,22 +620,26 @@ class ChatPanel(QWidget):
         self.close_button.setAutoDefault(False)
         self.close_button.clicked.connect(self._request_hide)
 
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self.configure_button)
-        header.addWidget(self.close_button)
-
-        self.provider_banner = QLabel("本地模拟模式 · 不会连接网络或使用 API 密钥")
+        self.provider_banner = QLabel("本地模拟模式 · 离线")
         self.provider_banner.setObjectName("providerBanner")
         self.provider_banner.setProperty("mode", "mock")
-        self.provider_banner.setWordWrap(True)
+        self.provider_banner.setTextFormat(Qt.TextFormat.PlainText)
+        self.provider_banner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         # Kept as a compatibility alias for the P3 UI checks.
         self.mock_banner = self.provider_banner
 
-        conversation_label = QLabel("会话")
-        conversation_label.setObjectName("conversationLabel")
+        identity = QVBoxLayout()
+        identity.setSpacing(1)
+        identity.addWidget(title)
+        identity.addWidget(self.provider_banner)
+        header = QHBoxLayout(header_frame)
+        header.setContentsMargins(14, 10, 10, 10)
+        header.setSpacing(8)
+        header.addWidget(portrait)
+        header.addLayout(identity, 1)
+        header.addWidget(self.configure_button)
+        header.addWidget(self.close_button)
+
         self.conversation_combo = QComboBox()
         self.conversation_combo.setObjectName("conversationSelector")
         self.conversation_combo.setAccessibleName("切换当前会话")
@@ -587,20 +648,22 @@ class ChatPanel(QWidget):
         self.conversation_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.conversation_combo.setMinimumContentsLength(12)
+        self.conversation_combo.setMinimumContentsLength(6)
+        self.conversation_combo.setPlaceholderText("当前会话")
         self.new_conversation_button = QPushButton("新会话")
         self.new_conversation_button.setObjectName("newConversationButton")
         self.new_conversation_button.setAccessibleName("新建会话")
         self.new_conversation_button.setAutoDefault(False)
-        self.manage_history_button = QPushButton("管理")
+        self.manage_history_button = QPushButton("历史")
         self.manage_history_button.setObjectName("manageHistoryButton")
         self.manage_history_button.setAccessibleName("管理全部聊天历史")
         self.manage_history_button.setAutoDefault(False)
 
-        conversation_bar = QHBoxLayout()
-        conversation_bar.setContentsMargins(0, 0, 0, 0)
+        session_bar = QFrame()
+        session_bar.setObjectName("chatSessionBar")
+        conversation_bar = QHBoxLayout(session_bar)
+        conversation_bar.setContentsMargins(12, 5, 12, 5)
         conversation_bar.setSpacing(6)
-        conversation_bar.addWidget(conversation_label)
         conversation_bar.addWidget(self.conversation_combo, 1)
         conversation_bar.addWidget(self.new_conversation_button)
         conversation_bar.addWidget(self.manage_history_button)
@@ -615,15 +678,14 @@ class ChatPanel(QWidget):
         self.message_container = QWidget()
         self.message_container.setObjectName("messageContainer")
         self.message_layout = QVBoxLayout(self.message_container)
-        self.message_layout.setContentsMargins(6, 8, 6, 8)
+        self.message_layout.setContentsMargins(12, 12, 12, 12)
         self.message_layout.setSpacing(10)
-        self.message_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.empty_state = QLabel("还没有消息。\n输入文字，验证本地模拟流式对话。")
+        self.empty_state = QLabel("开始一段对话\n可以先在本地试聊。")
         self.empty_state.setObjectName("emptyState")
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_state.setWordWrap(True)
-        self.message_layout.addWidget(self.empty_state)
+        self.message_layout.addWidget(self.empty_state, 1)
         self.scroll_area.setWidget(self.message_container)
         self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
 
@@ -631,14 +693,15 @@ class ChatPanel(QWidget):
         self.status_label.setObjectName("conversationStatus")
         self.status_label.setProperty("kind", "neutral")
         self.status_label.setAccessibleName("对话状态")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setWordWrap(True)
+        self.status_label.hide()
 
         self.input = ChatInput()
         self.input.setObjectName("chatInput")
         self.input.setAccessibleName("聊天输入")
-        self.input.setPlaceholderText("输入消息；Enter 发送，Shift+Enter 换行")
-        self.input.setMinimumHeight(68)
-        self.input.setMaximumHeight(110)
+        self.input.setPlaceholderText("输入消息，Enter 发送，Shift+Enter 换行")
+        self.input.setFixedHeight(66)
         self.input.send_key_pressed.connect(self._request_send)
         self.input.textChanged.connect(self._sync_action_enabled)
         self.input.image_paste_requested.connect(self._request_pasted_image)
@@ -646,7 +709,7 @@ class ChatPanel(QWidget):
             lambda paths: self._request_attachment_paths(paths, AttachmentSource.CLIPBOARD)
         )
 
-        self.attach_button = QPushButton("＋附件")
+        self.attach_button = QPushButton("附件")
         self.attach_button.setObjectName("attachButton")
         self.attach_button.setAccessibleName("添加图片或文档附件")
         self.attach_button.setAutoDefault(False)
@@ -654,22 +717,19 @@ class ChatPanel(QWidget):
         self.attachment_status = QLabel()
         self.attachment_status.setObjectName("attachmentStatus")
         self.attachment_status.setWordWrap(True)
+        self.attachment_status.hide()
         self.attachment_list = QWidget()
         self.attachment_list.setObjectName("draftAttachments")
         self.attachment_list_layout = QVBoxLayout(self.attachment_list)
         self.attachment_list_layout.setContentsMargins(0, 0, 0, 0)
         self.attachment_list_layout.setSpacing(4)
-
-        attachment_toolbar = QHBoxLayout()
-        attachment_toolbar.setContentsMargins(0, 0, 0, 0)
-        attachment_toolbar.addWidget(self.attach_button)
-        attachment_toolbar.addWidget(self.attachment_status, 1)
-
-        attachment_composer = QVBoxLayout()
-        attachment_composer.setContentsMargins(0, 0, 0, 0)
-        attachment_composer.setSpacing(4)
-        attachment_composer.addLayout(attachment_toolbar)
-        attachment_composer.addWidget(self.attachment_list)
+        self.attachment_scroll = QScrollArea()
+        self.attachment_scroll.setObjectName("draftScroll")
+        self.attachment_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.attachment_scroll.setWidgetResizable(True)
+        self.attachment_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.attachment_scroll.setWidget(self.attachment_list)
+        self.attachment_scroll.hide()
 
         self.push_to_talk_button = QPushButton("按住说话")
         self.push_to_talk_button.setObjectName("pushToTalkButton")
@@ -688,14 +748,14 @@ class ChatPanel(QWidget):
         self.voice_stop_button.clicked.connect(self.voice_stop_requested.emit)
         self.voice_status = QLabel("语音未配置")
         self.voice_status.setObjectName("voiceStatus")
+        self.voice_status.setTextFormat(Qt.TextFormat.PlainText)
         self.voice_status.setWordWrap(True)
         voice_toolbar = QHBoxLayout()
         voice_toolbar.setContentsMargins(0, 0, 0, 0)
         voice_toolbar.setSpacing(5)
         voice_toolbar.addWidget(self.push_to_talk_button)
         voice_toolbar.addWidget(self.hands_free_button)
-        voice_toolbar.addWidget(self.voice_stop_button)
-        voice_toolbar.addWidget(self.voice_status, 1)
+        voice_toolbar.addStretch(1)
 
         self.screenshot_button = QPushButton("截图")
         self.screenshot_button.setObjectName("screenshotButton")
@@ -706,57 +766,90 @@ class ChatPanel(QWidget):
         self.visual_source_combo.addItem("共享屏幕", "screen")
         self.visual_source_combo.addItem("共享窗口", "window")
         self.visual_source_combo.addItem("共享相机", "camera")
-        self.visual_start_button = QPushButton("开始")
+        self.visual_start_button = QPushButton("开始共享")
         self.visual_start_button.setObjectName("visualStartButton")
         self.visual_start_button.setAutoDefault(False)
         self.visual_start_button.clicked.connect(
             lambda: self.visual_source_requested.emit(str(self.visual_source_combo.currentData()))
         )
-        self.visual_stop_button = QPushButton("停止")
+        self.visual_stop_button = QPushButton("停止共享")
         self.visual_stop_button.setObjectName("visualStopButton")
         self.visual_stop_button.setAutoDefault(False)
         self.visual_stop_button.clicked.connect(self.visual_stop_requested.emit)
         self.privacy_button = QPushButton("隐私")
         self.privacy_button.setObjectName("privacyButton")
         self.privacy_button.setCheckable(True)
+        self.privacy_button.setAccessibleName("隐私模式")
+        self.privacy_button.setToolTip("暂停语音和视觉采集")
         self.privacy_button.setAutoDefault(False)
         self.privacy_button.toggled.connect(self.privacy_mode_requested.emit)
         self.visual_status = QLabel("视觉已关闭")
         self.visual_status.setObjectName("visualStatus")
         self.visual_status.setWordWrap(True)
+        self.visual_status.setTextFormat(Qt.TextFormat.PlainText)
         visual_toolbar = QHBoxLayout()
         visual_toolbar.setContentsMargins(0, 0, 0, 0)
         visual_toolbar.setSpacing(5)
         visual_toolbar.addWidget(self.screenshot_button)
-        visual_toolbar.addWidget(self.visual_source_combo)
+        visual_toolbar.addWidget(self.visual_source_combo, 1)
         visual_toolbar.addWidget(self.visual_start_button)
-        visual_toolbar.addWidget(self.visual_stop_button)
-        visual_toolbar.addWidget(self.privacy_button)
+
+        self.media_tools = QFrame()
+        self.media_tools.setObjectName("mediaTools")
+        tools_layout = QVBoxLayout(self.media_tools)
+        tools_layout.setContentsMargins(8, 6, 8, 6)
+        tools_layout.setSpacing(4)
+        tools_layout.addLayout(voice_toolbar)
+        tools_layout.addLayout(visual_toolbar)
+        self.media_tools_button = QPushButton("语音与共享")
+        self.media_tools_button.setObjectName("mediaToolsButton")
+        self.media_tools_button.setIconSize(QSize(12, 12))
+        self.media_tools_button.setCheckable(True)
+        self.media_tools_button.setAutoDefault(False)
+        self.media_tools_button.setAccessibleName("展开或收起语音、截图与共享工具")
+        self.media_tools_button.setToolTip("按住说话、免提、截图与实时共享")
+        self.media_tools_button.toggled.connect(self._sync_media_presentation)
 
         self.action_button = QPushButton("发送")
         self.action_button.setObjectName("actionButton")
         self.action_button.setAutoDefault(False)
         self.action_button.clicked.connect(self._on_action_clicked)
 
-        composer = QHBoxLayout()
-        composer.setContentsMargins(0, 0, 0, 0)
-        composer.setSpacing(8)
-        composer.addWidget(self.input, 1)
-        composer.addWidget(self.action_button, 0, Qt.AlignmentFlag.AlignBottom)
+        actions = QHBoxLayout()
+        actions.setSpacing(4)
+        actions.addWidget(self.attach_button)
+        actions.addWidget(self.media_tools_button)
+        actions.addWidget(self.privacy_button)
+        actions.addStretch(1)
+        actions.addWidget(self.action_button)
+
+        composer_frame = QFrame()
+        composer_frame.setObjectName("chatComposer")
+        composer = QVBoxLayout(composer_frame)
+        composer.setContentsMargins(12, 8, 12, 10)
+        composer.setSpacing(5)
+        composer.addWidget(self.status_label)
+        composer.addWidget(self.media_tools)
+        for indicator, stop in (
+            (self.voice_status, self.voice_stop_button),
+            (self.visual_status, self.visual_stop_button),
+        ):
+            activity = QHBoxLayout()
+            activity.addWidget(indicator, 1)
+            activity.addWidget(stop)
+            composer.addLayout(activity)
+        composer.addWidget(self.attachment_status)
+        composer.addWidget(self.attachment_scroll)
+        composer.addWidget(self.input)
+        composer.addLayout(actions)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 14)
-        layout.setSpacing(9)
-        layout.addLayout(header)
-        layout.addWidget(self.provider_banner)
-        layout.addLayout(conversation_bar)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        layout.addWidget(header_frame)
+        layout.addWidget(session_bar)
         layout.addWidget(self.scroll_area, 1)
-        layout.addWidget(self.status_label)
-        layout.addLayout(voice_toolbar)
-        layout.addLayout(visual_toolbar)
-        layout.addWidget(self.visual_status)
-        layout.addLayout(attachment_composer)
-        layout.addLayout(composer)
+        layout.addWidget(composer_frame)
 
         self._escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._escape_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -833,6 +926,7 @@ class ChatPanel(QWidget):
     def set_attachment_processing(self, busy: bool) -> None:
         self._attachment_busy = bool(busy)
         self.attachment_status.setText("正在后台处理附件…" if busy else "")
+        self.attachment_status.setVisible(busy)
         self._sync_action_enabled()
         self._sync_conversation_controls()
 
@@ -846,9 +940,12 @@ class ChatPanel(QWidget):
         self._hands_free_available = bool(available and hands_free_available)
         self.push_to_talk_button.setEnabled(self._voice_available and not self._privacy_mode)
         self.hands_free_button.setEnabled(self._hands_free_available and not self._privacy_mode)
-        self.voice_stop_button.setEnabled(self._voice_available and self._voice_state != "off")
         if not self._voice_available:
             self.voice_status.setText("语音未配置")
+            self._voice_notice = False
+        elif self._voice_state == "off" and not self._voice_notice:
+            self.voice_status.setText("语音已关闭")
+        self._sync_media_presentation()
 
     def set_voice_state(self, state_object: object) -> None:
         state = str(getattr(state_object, "value", state_object))
@@ -863,33 +960,44 @@ class ChatPanel(QWidget):
         if state not in labels:
             return
         self._voice_state = state
+        self._voice_notice = False
         self.voice_status.setText(labels[state])
+        self.voice_status.setProperty("error", False)
         self.voice_status.setProperty("state", state)
         self.voice_status.style().unpolish(self.voice_status)
         self.voice_status.style().polish(self.voice_status)
-        self.voice_stop_button.setEnabled(self._voice_available and state != "off")
         self.push_to_talk_button.setText("松开发送" if state == "capturing" else "按住说话")
+        self._sync_media_presentation()
 
     def set_voice_status(self, message: str, error: bool = False) -> None:
+        self._voice_notice = bool(message)
         self.voice_status.setText(str(message))
         self.voice_status.setProperty("error", bool(error))
         self.voice_status.style().unpolish(self.voice_status)
         self.voice_status.style().polish(self.voice_status)
+        self._sync_media_presentation()
 
     def set_hands_free_checked(self, enabled: bool) -> None:
         blocked = self.hands_free_button.blockSignals(True)
         self.hands_free_button.setChecked(bool(enabled))
         self.hands_free_button.blockSignals(blocked)
+        self._sync_media_presentation()
 
     def set_visual_state(self, active: bool, _kind: str, source_name: str) -> None:
         self._visual_active = bool(active)
-        self.visual_status.setText(f"正在共享 · {source_name}" if active else "视觉已关闭")
+        if active:
+            self.visual_status.setText(f"正在共享 · {source_name}")
+        else:
+            self.visual_status.setText(
+                "隐私模式：实时采集已停止" if self._privacy_mode else "视觉已关闭"
+            )
         self.visual_status.setProperty("active", bool(active))
         self.visual_status.style().unpolish(self.visual_status)
         self.visual_status.style().polish(self.visual_status)
         self.visual_start_button.setEnabled(not active and not self._privacy_mode)
         self.visual_source_combo.setEnabled(not active and not self._privacy_mode)
         self.visual_stop_button.setEnabled(active)
+        self._sync_media_presentation()
 
     def set_privacy_mode(self, enabled: bool) -> None:
         self._privacy_mode = bool(enabled)
@@ -901,8 +1009,21 @@ class ChatPanel(QWidget):
         self.screenshot_button.setEnabled(not self._privacy_mode)
         self.push_to_talk_button.setEnabled(self._voice_available and not self._privacy_mode)
         self.hands_free_button.setEnabled(self._hands_free_available and not self._privacy_mode)
-        if self._privacy_mode:
-            self.visual_status.setText("隐私模式：实时采集已停止")
+        if not self._visual_active:
+            self.visual_status.setText("隐私模式：实时采集已停止" if enabled else "视觉已关闭")
+        self._sync_media_presentation()
+
+    def _sync_media_presentation(self) -> None:
+        expanded = self.media_tools_button.isChecked()
+        arrow = QStyle.StandardPixmap.SP_ArrowUp if expanded else QStyle.StandardPixmap.SP_ArrowDown
+        self.media_tools_button.setIcon(self.style().standardIcon(arrow))
+        self.media_tools.setVisible(expanded)
+        voice_active = self._voice_state != "off" or self.hands_free_button.isChecked()
+        self.voice_status.setVisible(expanded or voice_active or self._voice_notice)
+        self.voice_stop_button.setVisible(voice_active)
+        self.voice_stop_button.setEnabled(self._voice_available and voice_active)
+        self.visual_status.setVisible(self._visual_active or self._privacy_mode)
+        self.visual_stop_button.setVisible(self._visual_active)
 
     def add_draft_attachment(self, attachment: AttachmentSnapshot) -> bool:
         if attachment.attachment_id in {
@@ -947,6 +1068,7 @@ class ChatPanel(QWidget):
                 f"{attachment.display_name} · {_format_bytes(attachment.size_bytes)}"
                 f"{' · 文本已截断' if attachment.text_truncated else ''}"
             )
+            label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             remove = QPushButton("移除")
             remove.setAutoDefault(False)
@@ -959,7 +1081,10 @@ class ChatPanel(QWidget):
             row_layout.addWidget(label, 1)
             row_layout.addWidget(remove)
             self.attachment_list_layout.addWidget(row)
-        self.attachment_list.setVisible(bool(self._draft_attachments))
+        self.attachment_list_layout.activate()
+        preview_height = self.attachment_list_layout.sizeHint().height()
+        self.attachment_scroll.setFixedHeight(min(72, preview_height + 2))
+        self.attachment_scroll.setVisible(bool(self._draft_attachments))
 
     @property
     def provider_mode(self) -> str:
@@ -976,18 +1101,19 @@ class ChatPanel(QWidget):
         # non-reminder request at the provider boundary.
         self._chat_enabled = True
         if mode == "mock":
-            banner = "本地模拟模式 · 不会连接网络或使用 API 密钥"
-            empty = "还没有消息。\n输入文字，验证本地模拟流式对话。"
-            placeholder = "输入消息；Enter 发送，Shift+Enter 换行"
+            banner = "本地模拟模式 · 离线"
+            empty = "开始一段对话\n可以先在本地试聊。"
+            placeholder = "输入消息，Enter 发送，Shift+Enter 换行"
         elif mode == "provider":
             banner = f"真实模型 · {provider_name or '已配置供应商'}"
-            empty = "还没有消息。\n输入文字开始对话。"
-            placeholder = "输入消息；Enter 发送，Shift+Enter 换行"
+            empty = "开始一段对话\n今天想聊些什么？"
+            placeholder = "输入消息，Enter 发送，Shift+Enter 换行"
         else:
-            banner = "尚未配置对话模型 · 本地提醒仍可使用，普通聊天需先配置模型"
-            empty = "尚未配置可用的对话模型。\n你仍可输入“明天下午三点提醒我…”。"
+            banner = "模型尚未配置 · 本地提醒仍可使用"
+            empty = "创建本地提醒\n试试输入“明天下午三点提醒我交报告”。"
             placeholder = "可输入本地提醒；普通聊天需先配置模型"
         self.provider_banner.setText(banner)
+        self.provider_banner.setToolTip(banner)
         self.provider_banner.setProperty("mode", mode)
         self.provider_banner.style().unpolish(self.provider_banner)
         self.provider_banner.style().polish(self.provider_banner)
@@ -1163,6 +1289,7 @@ class ChatPanel(QWidget):
 
     def set_status(self, text: str, *, kind: str = "neutral") -> None:
         self.status_label.setText(text)
+        self.status_label.setVisible(bool(text) and (kind != "neutral" or text != "就绪"))
         self.status_label.setProperty("kind", kind)
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
@@ -1410,6 +1537,8 @@ class ChatPanel(QWidget):
         option = QStyleOption()
         option.initFrom(self)
         painter = QPainter(self)
+        if not self.styleSheet():
+            painter.fillRect(self.rect(), self.palette().window())
         self.style().drawPrimitive(QStyle.PrimitiveElement.PE_Widget, option, painter, self)
 
     def _request_hide(self) -> None:
@@ -1656,6 +1785,9 @@ class ChatPanel(QWidget):
 
     def _after_message_change(self) -> None:
         self.empty_state.setVisible(not self._message_order)
+        self.message_layout.setAlignment(
+            Qt.AlignmentFlag.AlignTop if self._message_order else Qt.AlignmentFlag(0)
+        )
         self._resize_bubbles()
         self._schedule_bubble_resize()
         self.message_container.adjustSize()
@@ -1843,206 +1975,92 @@ def _temporal_timezone_text(commitment: TemporalCommitment) -> str:
 
 
 _PANEL_STYLESHEET = """
-QWidget#chatPanel {
-    background: #111827;
-    border: 1px solid #334155;
-    border-radius: 14px;
-    color: #e5e7eb;
+QWidget#chatPanel { background: #faf9f7; border: 1px solid #bcc3c2; border-radius: 14px; }
+QFrame#chatHeader {
+    background: #192632; border: none; border-top-left-radius: 13px;
+    border-top-right-radius: 13px;
 }
-QLabel#panelTitle {
-    color: #f8fafc;
-    font-size: 17px;
-    font-weight: 650;
+QLabel#panelTitle { color: #fffaf6; font-size: 20px; font-weight: 650; }
+QLabel#providerBanner { color: #c2d2d7; font-size: 12px; }
+QLabel#providerBanner[mode="unconfigured"] { color: #f3b6a3; }
+QPushButton#configureButton, QPushButton#closeButton {
+    color: #eef0ef; background: transparent; border: 1px solid #53616a;
+    border-radius: 6px; padding: 2px 7px; min-height: 22px;
 }
-QPushButton#closeButton {
-    background: transparent;
-    border: none;
-    color: #94a3b8;
-    font-size: 21px;
-    min-width: 28px;
-    min-height: 28px;
-}
-QPushButton#closeButton:hover { color: #f8fafc; background: #1e293b; border-radius: 6px; }
-QPushButton#configureButton {
-    background: transparent;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #cbd5e1;
-    padding: 4px 8px;
-}
-QPushButton#configureButton:hover { color: #f8fafc; border-color: #22d3ee; }
-QLabel#conversationLabel { color: #94a3b8; }
+QPushButton#closeButton { font-size: 18px; border-color: transparent; }
+QPushButton#configureButton:hover, QPushButton#closeButton:hover { background: #364652; }
+QPushButton#configureButton:focus, QPushButton#closeButton:focus { border-color: #edab96; }
+QFrame#chatSessionBar { background: #fff; border-bottom: 1px solid #dce0dd; }
 QComboBox#conversationSelector {
-    background: #0f172a;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #e2e8f0;
-    min-height: 26px;
-    padding: 2px 8px;
+    background: #f5f5f2; color: #263540; border: 1px solid #e1e4df;
+    border-radius: 5px; padding: 3px 7px;
 }
-QComboBox#conversationSelector:hover { border-color: #22d3ee; }
-QComboBox#conversationSelector:disabled { color: #64748b; border-color: #334155; }
-QComboBox#conversationSelector QAbstractItemView {
-    background: #0f172a;
-    border: 1px solid #475569;
-    color: #e2e8f0;
-    selection-background-color: #164e63;
-}
+QComboBox#conversationSelector:focus { border-color: #366982; }
 QPushButton#newConversationButton, QPushButton#manageHistoryButton {
-    background: transparent;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #cbd5e1;
-    min-height: 26px;
-    padding: 2px 7px;
+    background: transparent; color: #475660; border: 1px solid transparent; padding: 3px 7px;
 }
 QPushButton#newConversationButton:hover, QPushButton#manageHistoryButton:hover {
-    color: #f8fafc;
-    border-color: #22d3ee;
+    background: #f5efeb;
 }
-QPushButton#newConversationButton:disabled { color: #64748b; border-color: #334155; }
-QLabel#providerBanner {
-    background: #172554;
-    border: 1px solid #1d4ed8;
-    border-radius: 7px;
-    color: #bfdbfe;
-    padding: 7px 9px;
+QPushButton#newConversationButton:focus, QPushButton#manageHistoryButton:focus {
+    border-color: #366982;
 }
-QLabel#providerBanner[mode="provider"] {
-    background: #052e16;
-    border-color: #15803d;
-    color: #bbf7d0;
+QPushButton#newConversationButton:disabled, QPushButton#manageHistoryButton:disabled {
+    color: #737c80;
 }
-QLabel#providerBanner[mode="unconfigured"] {
-    background: #451a03;
-    border-color: #b45309;
-    color: #fed7aa;
-}
-QScrollArea#messageScroll, QWidget#messageContainer { background: transparent; }
-QLabel#emptyState { color: #94a3b8; padding: 30px 18px; }
+QScrollArea#messageScroll, QWidget#messageContainer { background: #faf9f7; border: none; }
+QLabel#emptyState { color: #586773; font-size: 15px; padding: 18px 8px; }
 QFrame#userBubble {
-    background: #164e63;
-    border: 1px solid #0e7490;
-    border-radius: 10px;
+    background: #f9eae5; border: 1px solid #ead4cc; border-radius: 12px;
+    border-top-right-radius: 3px;
 }
 QFrame#assistantBubble {
-    background: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 10px;
+    background: white; border: 1px solid #dbe0db; border-radius: 12px;
+    border-top-left-radius: 3px;
 }
+QLabel#messageRole { color: #455864; font-size: 12px; font-weight: 600; }
+QFrame#userBubble QLabel#messageRole { color: #8b4034; }
+QTextEdit#messageText { background: transparent; color: #22303a; border: none; padding: 0; }
+QLabel#messageStatus, QLabel#attachmentMetadata, QLabel#reminderCardTimezone,
+QLabel#reminderCardState { color: #586773; font-size: 12px; }
 QFrame#reminderConfirmationCard {
-    background: #0f172a;
-    border: 1px solid #0e7490;
-    border-radius: 8px;
+    background: #f7f6f1; border: 1px solid #d8dcd6; border-radius: 7px;
 }
-QPlainTextEdit#reminderCardContent {
-    background: #111827;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #f8fafc;
-    padding: 5px;
+QFrame#reminderConfirmationCard QPushButton { padding: 3px 5px; }
+QLabel#attachmentThumbnail, QWidget#draftAttachmentRow {
+    background: #f3f4f1; border: 1px solid #dce0da; border-radius: 5px;
 }
-QLabel#reminderCardTimezone, QLabel#reminderCardState {
-    color: #cbd5e1;
-    font-size: 11px;
+QFrame#chatComposer {
+    background: white; border-top: 1px solid #dce0dd; border-bottom-left-radius: 13px;
+    border-bottom-right-radius: 13px;
 }
-QLabel#messageRole { color: #a5f3fc; font-size: 11px; font-weight: 600; }
-QTextEdit#messageText { background: transparent; color: #f1f5f9; padding: 0; }
-QLabel#messageStatus { color: #94a3b8; font-size: 11px; }
-QWidget#messageAttachments, QWidget#draftAttachments { background: transparent; }
-QWidget#draftAttachmentRow {
-    background: #1e293b;
-    border: 1px solid #475569;
-    border-radius: 7px;
-    color: #e2e8f0;
+QFrame#mediaTools { background: #f5f5f2; border: 1px solid #dadfda; border-radius: 7px; }
+QWidget#draftAttachments, QScrollArea#draftScroll { background: white; border: none; }
+QLabel#conversationStatus, QLabel#voiceStatus, QLabel#visualStatus, QLabel#attachmentStatus {
+    color: #50616c; font-size: 12px;
 }
-QLabel#attachmentMetadata { color: #cbd5e1; font-size: 11px; }
-QLabel#attachmentThumbnail {
-    background: #0f172a;
-    border: 1px solid #475569;
-    border-radius: 5px;
+QLabel#voiceStatus[state="listening"], QLabel#voiceStatus[state="capturing"],
+QLabel#visualStatus[active="true"] { color: #8c382c; font-weight: 600; }
+QLabel#conversationStatus[kind="error"], QLabel#voiceStatus[error="true"] { color: #982a25; }
+QLabel#conversationStatus[kind="focus"] { color: #6c4975; font-weight: 600; }
+QLabel#conversationStatus[kind="success"] { color: #3c6656; }
+QPushButton#attachButton, QPushButton#mediaToolsButton, QPushButton#privacyButton {
+    border-color: #dbe0db; padding: 3px 7px;
 }
-QLabel#attachmentStatus { color: #67e8f9; font-size: 11px; }
-QLabel#voiceStatus { color: #94a3b8; font-size: 11px; }
-QLabel#voiceStatus[state="listening"] { color: #67e8f9; }
-QLabel#voiceStatus[state="capturing"] { color: #fbbf24; font-weight: 600; }
-QLabel#voiceStatus[state="transcribing"], QLabel#voiceStatus[state="thinking"] {
-    color: #c4b5fd;
+QPushButton#mediaToolsButton:checked, QPushButton#privacyButton:checked {
+    background: #f9eae5; color: #873a30; border-color: #bc8274;
 }
-QLabel#voiceStatus[state="speaking"] { color: #86efac; }
-QLabel#voiceStatus[error="true"] { color: #fca5a5; }
-QLabel#visualStatus { color: #94a3b8; font-size: 11px; }
-QLabel#visualStatus[active="true"] { color: #fbbf24; font-weight: 600; }
-QComboBox#visualSourceCombo {
-    background: #0f172a;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #e2e8f0;
-    min-height: 26px;
-}
-QPushButton#screenshotButton, QPushButton#visualStartButton,
-QPushButton#visualStopButton, QPushButton#privacyButton {
-    background: transparent;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #cbd5e1;
-    min-height: 26px;
-    padding: 2px 7px;
-}
-QPushButton#privacyButton:checked { background: #7f1d1d; border-color: #f87171; }
-QPushButton#pushToTalkButton, QPushButton#handsFreeButton, QPushButton#voiceStopButton {
-    background: transparent;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #cbd5e1;
-    min-height: 26px;
-    padding: 2px 7px;
-}
-QPushButton#handsFreeButton:checked { background: #164e63; border-color: #22d3ee; }
-QPushButton#pushToTalkButton:pressed { background: #78350f; border-color: #f59e0b; }
-QPushButton#pushToTalkButton:disabled, QPushButton#handsFreeButton:disabled,
-QPushButton#voiceStopButton:disabled { color: #64748b; border-color: #334155; }
-QPushButton#attachButton {
-    background: transparent;
-    border: 1px solid #475569;
-    border-radius: 6px;
-    color: #cbd5e1;
-    min-height: 26px;
-    padding: 2px 8px;
-}
-QPushButton#attachButton:hover { border-color: #22d3ee; color: #f8fafc; }
-QPushButton#attachButton:disabled { border-color: #334155; color: #64748b; }
-QPushButton#retryButton {
-    background: transparent;
-    border: 1px solid #64748b;
-    border-radius: 5px;
-    color: #e2e8f0;
-    padding: 3px 8px;
-}
-QLabel#conversationStatus { color: #94a3b8; }
-QLabel#conversationStatus[kind="working"] { color: #67e8f9; }
-QLabel#conversationStatus[kind="focus"] { color: #c4b5fd; font-weight: 600; }
-QLabel#conversationStatus[kind="success"] { color: #86efac; }
-QLabel#conversationStatus[kind="error"] { color: #fca5a5; }
-QPlainTextEdit#chatInput {
-    background: #0f172a;
-    border: 1px solid #475569;
-    border-radius: 8px;
-    color: #f8fafc;
-    padding: 8px;
-    selection-background-color: #0e7490;
-}
-QPlainTextEdit#chatInput:focus { border-color: #22d3ee; }
+QPushButton#attachButton:focus, QPushButton#mediaToolsButton:focus,
+QPushButton#privacyButton:focus { border-color: #366982; }
+QPlainTextEdit#chatInput { border-radius: 8px; padding: 6px 8px; }
 QPushButton#actionButton {
-    background: #0891b2;
-    border: none;
-    border-radius: 8px;
-    color: white;
-    min-width: 68px;
-    min-height: 38px;
-    padding: 0 12px;
-    font-weight: 600;
+    background: #a34335; color: #ffffff; border: 1px solid #a34335;
+    border-radius: 6px; min-width: 44px; padding: 3px 9px; font-weight: 600;
 }
-QPushButton#actionButton[active="true"] { background: #b45309; }
-QPushButton#actionButton:disabled { background: #334155; color: #94a3b8; }
+QPushButton#actionButton:hover { background: #89392d; }
+QPushButton#actionButton[active="true"] { background: #31444e; border-color: #31444e; }
+QPushButton#actionButton:focus { border: 2px solid #243e50; padding: 2px 8px; }
+QPushButton#actionButton:disabled {
+    background: #ede6e2; border-color: #ede6e2; color: #756b68;
+}
 """

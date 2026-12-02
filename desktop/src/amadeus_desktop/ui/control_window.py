@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QSize, Signal
 from PySide6.QtGui import QCloseEvent, QHideEvent, QShowEvent
-from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+from amadeus_desktop.ui.theme import apply_surface_theme
+from amadeus_desktop.ui.tray import create_app_icon
 
 
 class ControlWindow(QWidget):
@@ -20,13 +23,31 @@ class ControlWindow(QWidget):
         self.setWindowTitle("Amadeus")
         self.setMinimumSize(360, 180)
 
-        title = QLabel("Amadeus 桌宠控制")
-        title.setStyleSheet("font-size: 18px; font-weight: 600;")
+        mark = QLabel()
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon = create_app_icon()
+        mark.setPixmap(icon.pixmap(QSize(40, 40), self.devicePixelRatioF()))
+        title = QLabel("桌宠控制")
+        title.setProperty("uiRole", "pageTitle")
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        header.addWidget(mark)
+        header.addWidget(title, 1)
 
-        status = QLabel(status_message or "P4 文字对话已支持安全配置真实模型。")
+        status = QLabel(
+            status_message
+            or (
+                "可从系统托盘重新打开桌宠。"
+                if tray_available
+                else "系统托盘不可用，可在此设置对话模型或退出。"
+            )
+        )
+        status.setProperty("uiRole", "description")
         status.setWordWrap(True)
 
         self.model_settings_button = QPushButton("对话模型设置")
+        self.model_settings_button.setProperty("variant", "primary")
         self.model_settings_button.clicked.connect(self.model_settings_requested.emit)
 
         self.hide_button = QPushButton("隐藏窗口")
@@ -37,12 +58,18 @@ class ControlWindow(QWidget):
         self.exit_button.clicked.connect(self.exit_requested.emit)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(title)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+        layout.addLayout(header)
         layout.addWidget(status)
         layout.addStretch(1)
-        layout.addWidget(self.model_settings_button)
-        layout.addWidget(self.hide_button)
-        layout.addWidget(self.exit_button)
+        actions = QHBoxLayout()
+        actions.addWidget(self.model_settings_button)
+        actions.addStretch(1)
+        actions.addWidget(self.hide_button)
+        actions.addWidget(self.exit_button)
+        layout.addLayout(actions)
+        apply_surface_theme(self)
 
     def show_and_activate(self) -> None:
         self.showNormal()

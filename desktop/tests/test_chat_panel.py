@@ -106,6 +106,37 @@ def test_unconfigured_panel_accepts_reminder_commands_and_offers_setup(panel, qt
     assert "本地模拟模式" in panel.provider_banner.text()
 
 
+def test_collapsing_media_tools_keeps_active_capture_visible_and_stoppable(panel, qtbot) -> None:
+    panel.show()
+    assert not panel.push_to_talk_button.isVisible()
+    assert panel.privacy_button.isVisible()
+    qtbot.mouseClick(panel.media_tools_button, Qt.MouseButton.LeftButton)
+    assert panel.push_to_talk_button.isVisible()
+    assert panel.screenshot_button.isVisible()
+
+    panel.set_voice_available(True)
+    panel.set_voice_state("capturing")
+    panel.set_visual_state(True, "window", "测试窗口")
+    qtbot.mouseClick(panel.media_tools_button, Qt.MouseButton.LeftButton)
+
+    assert not panel.screenshot_button.isVisible()
+    assert panel.voice_status.isVisible() and panel.voice_status.text() == "正在收音"
+    assert panel.visual_status.isVisible() and "测试窗口" in panel.visual_status.text()
+    with qtbot.waitSignal(panel.voice_stop_requested):
+        qtbot.mouseClick(panel.voice_stop_button, Qt.MouseButton.LeftButton)
+    with qtbot.waitSignal(panel.visual_stop_requested):
+        qtbot.mouseClick(panel.visual_stop_button, Qt.MouseButton.LeftButton)
+    panel.set_voice_state("off")
+    panel.set_visual_state(False, "", "")
+    assert not panel.voice_stop_button.isVisible()
+    assert not panel.visual_stop_button.isVisible()
+
+    panel.set_privacy_mode(True)
+    assert panel.visual_status.isVisible() and "隐私模式" in panel.visual_status.text()
+    panel.set_voice_status("麦克风不可用", error=True)
+    assert panel.voice_status.isVisible()
+
+
 def test_panel_paints_an_opaque_styled_background(panel, qtbot) -> None:
     panel.show()
     qtbot.waitUntil(panel.isVisible)
@@ -113,6 +144,18 @@ def test_panel_paints_an_opaque_styled_background(panel, qtbot) -> None:
     image = panel.grab().toImage()
 
     assert image.pixelColor(5, panel.height() // 2).alpha() > 0
+
+
+def test_high_contrast_panel_paints_the_system_window_color(qtbot, monkeypatch) -> None:
+    monkeypatch.setattr("amadeus_desktop.ui.theme.high_contrast", lambda: True)
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    panel.show()
+    qtbot.waitUntil(panel.isVisible)
+
+    assert not panel.styleSheet()
+    image = panel.grab().toImage()
+    assert image.pixelColor(0, image.height() // 2) == panel.palette().window().color()
 
 
 def test_show_reconciles_bubble_width_after_native_viewport_settles(panel, qtbot) -> None:
