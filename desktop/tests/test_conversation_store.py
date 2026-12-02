@@ -110,6 +110,65 @@ def test_title_search_pages_duplicate_literal_names_in_stable_order(stores) -> N
     assert not store.list_conversations(title_query="' OR 1=1 --")
 
 
+def test_message_search_matches_visible_bodies_and_returns_original_snippets(stores) -> None:
+    _database, store, _jobs = stores
+    first = store.create_conversation()
+    second = store.create_conversation()
+    phrase = "周末🙂100%_OFF"
+    query = "周末🙂100%_off"
+    user = store.save_user_message(
+        first.conversation_id, "a", "user-a", "甲" * 80 + phrase + "乙" * 80
+    )
+    store.save_turn(second.conversation_id, "b", "user-b", "周末🙂1005XOFF", "assistant-b")
+    assistant = store.finalize_assistant(
+        "assistant-b", phrase, status="stopped", terminal_reason="user_stopped", attempt=1
+    )
+    store.create_conversation(query)
+    hidden = store.create_conversation()
+    store.save_user_message(hidden.conversation_id, "c", "user-c", phrase)
+    store.set_conversation_archived(hidden.conversation_id, True)
+    profile = store.create_profile("另一个人")
+    other = store.create_conversation(profile_id=profile.profile_id)
+    store.save_user_message(other.conversation_id, "d", "user-d", phrase)
+
+    hits, cursor = store.search_message_batch(query)
+    assert cursor is None
+    assert [(hit.message_id, hit.conversation_id, hit.role) for hit in hits] == [
+        (assistant.message_id, second.conversation_id, assistant.role),
+        (user.message_id, first.conversation_id, user.role),
+    ]
+    assert hits[0].conversation_title == hits[1].conversation_title == first.title
+    assert hits[1].created_at == user.created_at
+    assert hits[0].snippet == phrase
+    assert hits[1].snippet == "…" + "甲" * 32 + phrase + "乙" * 48 + "…"
+    assert store.search_message_batch("  ") == ((), None)
+    assert store.search_message_batch("' OR 1=1 --") == ((), None)
+    store.delete_conversation(first.conversation_id)
+    remaining, _ = store.search_message_batch(query)
+    assert [hit.message_id for hit in remaining] == [assistant.message_id]
+
+
+def test_message_search_continues_through_empty_batches_and_concurrent_writes(stores) -> None:
+    _database, store, _jobs = stores
+    chat = store.create_conversation()
+    old = store.save_user_message(chat.conversation_id, "old", "old-m", "共同短语")
+    for index in range(5):
+        store.save_user_message(chat.conversation_id, f"t-{index}", f"m-{index}", "隔开的行")
+    recent = store.save_user_message(chat.conversation_id, "recent", "recent-m", "共同短语")
+
+    hits, before = store.search_message_batch("共同", batch_size=2)
+    assert [hit.message_id for hit in hits] == [recent.message_id]
+    store.save_user_message(chat.conversation_id, "new", "new-m", "共同短语")
+    counts = []
+    ids = []
+    while before is not None:
+        hits, before = store.search_message_batch("共同", before_sequence=before, batch_size=2)
+        counts.append(len(hits))
+        ids.extend(hit.message_id for hit in hits)
+    assert counts == [0, 0, 1]
+    assert ids == [old.message_id]
+
+
 def test_user_commit_checkpoint_terminal_and_retry_reuse_stable_ids(stores) -> None:
     _database, store, _jobs = stores
     conversation = store.create_conversation()

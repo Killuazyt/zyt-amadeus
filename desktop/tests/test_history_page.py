@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QInputDialog
 
+from amadeus_desktop.storage_models import MessageSearchHit, StoredMessageRole
 from amadeus_desktop.ui.history_page import HistoryPage
 
 
@@ -334,3 +336,86 @@ def test_paging_keeps_scroll_and_selection_across_retries_and_drops_stale_append
     page.set_search_error("新对话", append=True)
     assert page.search_more_button.isHidden()
     assert page.conversation_list.count() == 0
+
+
+def test_message_search_opens_exact_hit_and_keeps_list_through_preview_and_paging(qtbot) -> None:
+    page = make_page(qtbot)
+    page.resize(680, 520)
+    page.show()
+    old_chat = {"conversation_id": "old", "title": "新对话"}
+    page.set_conversations([old_chat])
+    page.set_messages("old", [{"id": "active", "content": "当前聊天"}])
+    page.search_mode_combo.setCurrentIndex(1)
+    searches, previews, switches = [], [], []
+    page.search_requested.connect(searches.append)
+    page.message_hit_requested.connect(
+        lambda conversation, message: previews.append((conversation, message))
+    )
+    page.conversation_selected.connect(switches.append)
+    with qtbot.assertNotEmitted(page.search_requested, wait=250):
+        page.search_edit.setText("A  B")
+    assert page.submitted_search_query == ""
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    assert searches == ["A  B"]
+    stamp = datetime(2026, 12, 2, 10, 5, tzinfo=UTC)
+    hits = [
+        MessageSearchHit("old", "新对话", f"m{i}", 10 - i, role, stamp, f"第{i}条 A  B\n<img> 原文")
+        for i, role in enumerate([StoredMessageRole.USER, StoredMessageRole.ASSISTANT] * 2)
+    ]
+    page.set_message_search_results("A  B", hits[:2], has_more=True)
+    assert page.conversation_list.count() == 2
+    second = page.conversation_list.item(1)
+    assert "新对话" in second.text() and "Amadeus" in second.text()
+    assert stamp.astimezone().strftime("%Y-%m-%d %H:%M") in second.text()
+    assert "A  B <img> 原文" in second.text()
+    assert "A  B\n&lt;img&gt; 原文" in second.toolTip()
+    assert "<img>" not in second.toolTip()
+    page.conversation_list.setCurrentRow(1)
+    assert previews == []
+    page.conversation_list.setFocus()
+    qtbot.waitUntil(page.conversation_list.hasFocus)
+    qtbot.keyClick(page.conversation_list, Qt.Key.Key_Return)
+    assert previews == [("old", "m1")]
+    page.clear_source_preview()
+    page.set_conversations([old_chat], "old")
+    page.set_messages("old", [{"id": "m1", "content": "A  B"}], source_preview=True)
+    assert page.focus_message("m1")
+    assert page.conversation_list.currentItem() is second
+    assert page.current_title_label.text() == "新对话"
+    assert not page.delete_button.isEnabled()
+    assert not page.rename_button.isEnabled()
+    assert not page.clear_button.isEnabled()
+    assert page.search_query == "A  B"
+    with qtbot.waitSignal(page.search_more_requested) as more:
+        page.search_more_button.click()
+    assert more.args == ["A  B"]
+    page.set_message_search_results("A  B", hits[1:], append=True)
+    assert page.conversation_list.count() == 4
+    assert page.conversation_list.currentItem() is second
+    assert page.search_more_button.isHidden()
+    page.conversation_list.scrollToTop()
+    first = page.conversation_list.visualItemRect(page.conversation_list.item(0)).center()
+    qtbot.mouseClick(page.conversation_list.viewport(), Qt.MouseButton.LeftButton, pos=first)
+    assert previews[-1] == ("old", "m0")
+    assert switches == []
+
+
+def test_changing_scope_ignores_results_for_other_scope_with_same_keyword(qtbot) -> None:
+    page = make_page(qtbot)
+    page.set_conversations([{"id": "recent", "title": "最近会话"}])
+    page.search_edit.setText("同词")
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    page.search_mode_combo.setCurrentIndex(1)
+    assert page.search_query == "同词"
+    assert page.submitted_search_query == ""
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    page.set_search_results("同词", [{"id": "wrong", "title": "同词"}])
+    assert page.conversation_list.count() == 0
+    page.set_message_search_results("同词", [])
+    assert "没有匹配的消息" in page.search_notice.text()
+    page.search_mode_combo.setCurrentIndex(0)
+    qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+    page.set_search_results("同词", [{"id": "found", "title": "同词"}])
+    page.set_message_search_results("同词", [])
+    assert page.conversation_list.count() == 1
+    assert page.conversation_list.item(0).data(Qt.ItemDataRole.UserRole) == "found"

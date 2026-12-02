@@ -22,6 +22,7 @@ from amadeus_desktop.storage_models import (
     ConversationStatus,
     ConversationSummary,
     MessagePage,
+    MessageSearchHit,
     ProactiveDisposition,
     ProactiveInteractionEvent,
     ProactiveTrigger,
@@ -194,6 +195,65 @@ class ConversationStore:
             (*parameters, limit),
         ).fetchall()
         return tuple(_conversation_from_row(row) for row in rows)
+
+    def search_message_batch(
+        self,
+        query: str,
+        *,
+        before_sequence: int | None = None,
+        batch_size: int = 256,
+        profile_id: str = DEFAULT_PROFILE_ID,
+    ) -> tuple[tuple[MessageSearchHit, ...], int | None]:
+        """Search a bounded number of rows, including when no messages match."""
+
+        _validate_limit(batch_size, maximum=1_000)
+        if not query.strip():
+            return (), None
+        connection = self._database.connection
+        predicate = "" if before_sequence is None else "WHERE sequence < ?"
+        bounds = () if before_sequence is None else (before_sequence,)
+        # Reading the keys first bounds the body scan even with sparse IDs,
+        # archived conversations or long stretches without a match.
+        keys = connection.execute(
+            f"SELECT sequence FROM messages {predicate} ORDER BY sequence DESC LIMIT ?",
+            (*bounds, batch_size + 1),
+        ).fetchall()
+        if not keys:
+            return (), None
+        newest = keys[0][0]
+        oldest = keys[min(len(keys), batch_size) - 1][0]
+        rows = connection.execute(
+            """
+            SELECT m.sequence, m.id, m.conversation_id, c.title, m.role, m.created_at,
+                   m.content, instr(lower(m.content), lower(?)) AS match_at
+            FROM messages m CROSS JOIN conversations c
+            WHERE m.sequence BETWEEN ? AND ? AND c.id = m.conversation_id
+              AND c.profile_id = ? AND c.status = 'normal' AND match_at > 0
+            ORDER BY m.sequence DESC
+            """,
+            (query, oldest, newest, profile_id),
+        )
+        hits = []
+        for row in rows:
+            content = row["content"]
+            offset = row["match_at"] - 1
+            start = max(0, offset - 32)
+            end = offset + len(query) + 48
+            snippet = ("…" if start else "") + content[start:end]
+            if end < len(content):
+                snippet += "…"
+            hits.append(
+                MessageSearchHit(
+                    conversation_id=row["conversation_id"],
+                    conversation_title=row["title"],
+                    message_id=row["id"],
+                    sequence=row["sequence"],
+                    role=StoredMessageRole(row["role"]),
+                    created_at=_required_datetime(row["created_at"]),
+                    snippet=snippet,
+                )
+            )
+        return tuple(hits), oldest if len(keys) > batch_size else None
 
     def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
         title = _required_text(title, "title")

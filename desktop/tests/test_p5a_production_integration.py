@@ -30,8 +30,9 @@ from amadeus_desktop.chat_provider import (
     ScriptedScenario,
 )
 from amadeus_desktop.controller import ApplicationController
+from amadeus_desktop.conversation_store import ConversationStore
 from amadeus_desktop.credential_store import InMemoryCredentialStore
-from amadeus_desktop.data_runtime import SerialDataThread
+from amadeus_desktop.data_runtime import DataPriority, SerialDataThread
 from amadeus_desktop.database import SCHEMA_VERSION
 from amadeus_desktop.local_data_service import (
     ConversationSnapshot,
@@ -401,6 +402,80 @@ def test_source_open_discards_superseded_completions(qapp, monkeypatch) -> None:
     assert service.current_conversation_id is None
 
 
+def test_sparse_body_search_yields_to_chat_and_stops_after_query_changes(
+    qapp, qtbot, tmp_path, monkeypatch
+):
+    paths = AppPaths.for_current_user(tmp_path)
+    stores = create_local_data_stores(paths.database_file, paths.migration_backup_directory)
+    try:
+        conversation_id = stores.conversations.create_conversation().conversation_id
+        for index in range(270):
+            text = "较早的关键词" if index == 0 else "普通消息"
+            stores.conversations.save_user_message(
+                conversation_id, f"turn-{index}", f"m-{index}", text
+            )
+    finally:
+        stores.close()
+    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
+    started = threading.Event()
+    release = threading.Event()
+    events = []
+    search_batch = ConversationStore.search_message_batch
+
+    def observed_batch(store, *args, **kwargs):
+        events.append("batch")
+        if kwargs.get("before_sequence") is None:
+            started.set()
+            assert release.wait(3)
+        return search_batch(store, *args, **kwargs)
+
+    def write(stores):
+        stores.conversations.save_user_message(conversation_id, "new-turn", "new-msg", "新关键词")
+        events.append("write")
+
+    try:
+        _wait_ready(qtbot, controller)
+        monkeypatch.setattr(ConversationStore, "search_message_batch", observed_batch)
+        data = controller.data_service
+        results = []
+        errors = []
+        current = True
+
+        def search():
+            data.search_history_messages(
+                "关键词",
+                lambda rows, more: results.append((rows, more)),
+                errors.append,
+                is_current=lambda: current,
+            )
+
+        search()
+        qtbot.waitUntil(started.is_set)
+        controller.data_runtime.submit(write, priority=DataPriority.FOREGROUND)
+        release.set()
+        qtbot.waitUntil(lambda: bool(results))
+        hits, more = results.pop()
+        assert events == ["batch", "write", "batch"]
+        assert [hit.message_id for hit in hits] == ["m-0"]
+        assert not more and not errors
+
+        events.clear()
+        started.clear()
+        release.clear()
+        search()
+        qtbot.waitUntil(started.is_set)
+        current = False
+        release.set()
+        drained = []
+        controller.data_runtime.submit(lambda _: True, on_success=drained.append)
+        qtbot.waitUntil(lambda: bool(drained))
+        assert events == ["batch"]
+        assert not results and not errors
+    finally:
+        release.set()
+        _shutdown_controller(controller)
+
+
 def test_background_startup_restores_most_recent_conversation_and_pages_by_40(
     qtbot,
     tmp_path,
@@ -709,7 +784,7 @@ def test_history_search_ignores_stale_first_and_later_pages(qapp, qtbot, tmp_pat
         _shutdown_controller(controller)
 
 
-@pytest.mark.parametrize("origin", ["memory", "reminder"])
+@pytest.mark.parametrize("origin", ["memory", "reminder", "body_search"])
 def test_source_preview_pages_without_changing_active_chat(qapp, qtbot, tmp_path, origin):
     paths = AppPaths.for_current_user(tmp_path)
     stores = create_local_data_stores(paths.database_file, paths.migration_backup_directory)
@@ -720,14 +795,7 @@ def test_source_preview_pages_without_changing_active_chat(qapp, qtbot, tmp_path
             stores.conversations.save_user_message(
                 source.conversation_id, f"source-turn-{index}", message_id, "合成上下文"
             )
-        if origin == "memory":
-            stores.conversations.save_user_message(
-                source.conversation_id, "source-turn", source_ids[-1], "偏好温茶"
-            )
-            stores.memories.create_memory(
-                "preference", "饮品", "偏好温茶", source_message_ids=[source_ids[-1]]
-            )
-        else:
+        if origin == "reminder":
             stores.temporal_commitments.create_chat_draft(
                 source.conversation_id,
                 "提醒我浇花",
@@ -735,9 +803,25 @@ def test_source_preview_pages_without_changing_active_chat(qapp, qtbot, tmp_path
                 user_message_id=source_ids[-1],
                 commitment_id="source-reminder",
             )
+        else:
+            stores.conversations.save_user_message(
+                source.conversation_id, "source-turn", source_ids[-1], "偏好温茶"
+            )
+        if origin == "memory":
+            stores.memories.create_memory(
+                "preference", "饮品", "偏好温茶", source_message_ids=[source_ids[-1]]
+            )
         stores.conversations.save_user_message(
             source.conversation_id, "later-turn", "later-message", "来源之后的合成消息"
         )
+        if origin == "body_search":
+            duplicate = stores.conversations.create_conversation(source.title)
+            for index in range(100):
+                stores.conversations.save_user_message(
+                    duplicate.conversation_id, f"duplicate-{index}", f"hit-{index}", "同样偏好温茶"
+                )
+            for _ in range(200):
+                stores.conversations.create_conversation()
         active = stores.conversations.create_conversation("当前聊天", conversation_id="zz-active")
         for index in range(44):
             stores.conversations.save_user_message(
@@ -766,16 +850,34 @@ def test_source_preview_pages_without_changing_active_chat(qapp, qtbot, tmp_path
         )
         assert panel.add_draft_attachment(attachment)
         page.search_edit.setText("无关会话")
-        if origin == "memory":
-            controller.show_memory_settings()
-            source_button = controller.memory_page.open_source_button
+        if origin == "body_search":
+            controller.show_history_settings()
+            assert panel.conversation_combo.findData(source.conversation_id) == -1
+            page.search_mode_combo.setCurrentIndex(page.search_mode_combo.findData("body"))
+            page.search_edit.setText("温茶")
+            qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+            qtbot.waitUntil(lambda: page.conversation_list.count() == 100)
+            page.search_more_button.click()
+            qtbot.waitUntil(lambda: page.conversation_list.count() == 101)
+            target = page.conversation_list.item(100)
+            assert target.data(Qt.ItemDataRole.UserRole + 1) == source_ids[-1]
+            page.conversation_list.scrollToItem(target)
+            qtbot.mouseClick(
+                page.conversation_list.viewport(),
+                Qt.MouseButton.LeftButton,
+                pos=page.conversation_list.visualItemRect(target).center(),
+            )
         else:
-            controller.show_reminders_settings("source-reminder")
-            source_button = controller.reminders_page.source_button
-        qtbot.waitUntil(source_button.isEnabled)
-        source_button.click()
+            if origin == "memory":
+                controller.show_memory_settings()
+                source_button = controller.memory_page.open_source_button
+            else:
+                controller.show_reminders_settings("source-reminder")
+                source_button = controller.reminders_page.source_button
+            qtbot.waitUntil(source_button.isEnabled)
+            source_button.click()
         qtbot.waitUntil(lambda: page.message_ids == source_ids[-40:])
-        assert page.search_query == ""
+        assert page.search_query == ("温茶" if origin == "body_search" else "")
         active_cursor = data._next_before_sequence
         active_messages = panel.message_ids
         with qtbot.waitSignal(data.history_loaded):
@@ -793,6 +895,12 @@ def test_source_preview_pages_without_changing_active_chat(qapp, qtbot, tmp_path
             assert panel.message_ids == active_messages
             assert panel.input.toPlainText() == "只属于当前聊天的草稿"
             assert panel.draft_attachments == (attachment,)
+            if origin == "body_search":
+                assert page.conversation_list.count() == 101
+                assert (
+                    page.conversation_list.currentItem().data(Qt.ItemDataRole.UserRole + 1)
+                    == (source_ids[-1])
+                )
         assert page.load_older_button.isHidden()
         page.open_source_button.click()
         qtbot.waitUntil(lambda: panel.conversation_combo.currentData() == source.conversation_id)
@@ -810,6 +918,98 @@ def test_source_preview_pages_without_changing_active_chat(qapp, qtbot, tmp_path
         qtbot.waitUntil(lambda: panel.conversation_combo.currentData() == active.conversation_id)
         assert panel.input.toPlainText() == "只属于当前聊天的草稿"
         assert panel.draft_attachments == (attachment,)
+    finally:
+        _shutdown_controller(controller)
+
+
+def test_editing_query_discards_pending_hit_preview(qapp, qtbot, tmp_path):
+    paths = AppPaths.for_current_user(tmp_path)
+    stores = create_local_data_stores(paths.database_file, paths.migration_backup_directory)
+    try:
+        source = stores.conversations.create_conversation(conversation_id="source")
+        for i in range(2):
+            stores.conversations.save_user_message(
+                source.conversation_id, f"t-{i}", f"m-{i}", "原话"
+            )
+        active = stores.conversations.create_conversation(conversation_id="zz-active")
+    finally:
+        stores.close()
+
+    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
+    release = threading.Event()
+    try:
+        _wait_ready(qtbot, controller)
+        controller.show_history_settings()
+        page = controller.history_page
+        page.search_mode_combo.setCurrentIndex(page.search_mode_combo.findData("body"))
+        page.search_edit.setText("原话")
+        qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: page.conversation_list.count() == 2)
+        controller.data_runtime.submit(lambda _: release.wait(3))
+        for row in (0, 1):
+            hit = page.conversation_list.item(row)
+            qtbot.mouseClick(
+                page.conversation_list.viewport(),
+                Qt.MouseButton.LeftButton,
+                pos=page.conversation_list.visualItemRect(hit).center(),
+            )
+        qtbot.mouseClick(page.search_edit, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(page.search_edit.hasFocus)
+        page.search_edit.setText("另一句")
+        qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+        assert page.submitted_search_query == "另一句"
+        release.set()
+        qtbot.waitUntil(lambda: "没有匹配" in page.search_notice.text())
+        assert page.search_query == "另一句"
+        assert page.open_source_button.isHidden()
+        assert not page.message_ids
+        assert controller.data_service.current_conversation_id == active.conversation_id
+    finally:
+        release.set()
+        _shutdown_controller(controller)
+
+
+def test_deleted_message_search_hit_refreshes_results_and_preserves_draft(qapp, qtbot, tmp_path):
+    controller = _make_controller(qapp, tmp_path, ScriptedChatProvider())
+
+    def seed(stores):
+        source = stores.conversations.create_conversation("旧会话")
+        stores.conversations.save_user_message(
+            source.conversation_id, "source-turn", "source-message", "寻找这条记录"
+        )
+        return source.conversation_id
+
+    try:
+        _wait_ready(qtbot, controller)
+        active = controller.data_service.current_conversation_id
+        controller.chat_panel.input.setPlainText("保留我的草稿")
+        source_ids = []
+        controller.data_runtime.submit(seed, on_success=source_ids.append)
+        qtbot.waitUntil(lambda: bool(source_ids))
+        page = controller.history_page
+        controller.show_history_settings()
+        page.search_mode_combo.setCurrentIndex(page.search_mode_combo.findData("body"))
+        page.search_edit.setText("寻找这条记录")
+        qtbot.keyClick(page.search_edit, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: page.conversation_list.count() == 1)
+        deleted = []
+        controller.data_runtime.submit(
+            lambda stores: stores.conversations.delete_conversation(source_ids[0]),
+            on_success=deleted.append,
+        )
+        qtbot.waitUntil(lambda: deleted == [True])
+        hit = page.conversation_list.item(0)
+        qtbot.mouseClick(
+            page.conversation_list.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=page.conversation_list.visualItemRect(hit).center(),
+        )
+        qtbot.waitUntil(lambda: page.conversation_list.count() == 0)
+        assert page.search_query == "寻找这条记录"
+        assert "source-message" not in page.message_ids
+        assert page.open_source_button.isHidden()
+        assert controller.data_service.current_conversation_id == active
+        assert controller.chat_panel.input.toPlainText() == "保留我的草稿"
     finally:
         _shutdown_controller(controller)
 

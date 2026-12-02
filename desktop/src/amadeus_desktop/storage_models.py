@@ -386,6 +386,17 @@ class MessagePage:
 
 
 @dataclass(frozen=True, slots=True)
+class MessageSearchHit:
+    conversation_id: str
+    conversation_title: str
+    message_id: str
+    sequence: int
+    role: StoredMessageRole
+    created_at: datetime
+    snippet: str
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationSummary:
     summary_id: str
     conversation_id: str

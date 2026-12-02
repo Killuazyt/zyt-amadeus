@@ -14,6 +14,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -150,6 +151,7 @@ from amadeus_desktop.speech_runtime import SpeechNetworkRuntime
 from amadeus_desktop.storage_models import (
     Conversation,
     MessagePage,
+    MessageSearchHit,
     PersonaKnowledgeDraft,
     TemporalCommitment,
     TemporalCommitmentKind,
@@ -205,6 +207,7 @@ class _HistorySourcePreview:
     conversation: Conversation
     message_id: str
     before_sequence: int | None
+    from_search: bool = False
     loading: bool = False
 
 
@@ -728,6 +731,8 @@ class ApplicationController:
         self.history_page = self.settings_window.history_page
         self._history_search_request = 0
         self._history_search_cursor: tuple[datetime, str] | None = None
+        self._history_message_cursor: int | None = None
+        self._pending_search_hit: tuple[str, str] | None = None
         self._history_source_preview: _HistorySourcePreview | None = None
         self.memory_page = self.settings_window.memory_page
         self.reminders_page = self.settings_window.reminders_page
@@ -997,7 +1002,7 @@ class ApplicationController:
         self.reminders_page.cancel_requested.connect(self.data_service.cancel_temporal_commitment)
         self.reminders_page.snooze_requested.connect(self.data_service.snooze_temporal_commitment)
         self.reminders_page.delete_requested.connect(self._delete_temporal_commitment)
-        self.reminders_page.source_requested.connect(self.data_service.load_source_context)
+        self.reminders_page.source_requested.connect(self._open_history_source)
         self.memory_page.backup_requested.connect(self._request_backup)
         self.memory_page.clear_all_requested.connect(self._request_clear_all_memories)
         self.diagnostics_page.refresh_requested.connect(self._refresh_diagnostics)
@@ -1006,10 +1011,10 @@ class ApplicationController:
 
     def _on_settings_visibility_changed(self, visible: bool) -> None:
         if not visible:
-            self.data_service.invalidate_source_context()
+            self._invalidate_source_request()
 
     def _on_settings_page_changed(self, page: str) -> None:
-        self.data_service.invalidate_source_context()
+        self._invalidate_source_request()
         if page == "history":
             self.data_service.refresh_history()
         elif page == "memory":
@@ -2321,7 +2326,7 @@ class ApplicationController:
         self.data_service.conversation_loaded.connect(self._on_persisted_conversation_loaded)
         self.data_service.older_messages_loaded.connect(self._on_older_messages_loaded)
         self.data_service.history_loaded.connect(self._on_history_loaded)
-        self.data_service.history_deleted.connect(self.chat_panel.discard_conversation_drafts)
+        self.data_service.history_deleted.connect(self._on_history_deleted)
         self.data_service.memories_loaded.connect(self._on_memories_loaded)
         self.data_service.memories_cleared.connect(self._on_memories_cleared)
         self.data_service.memory_sources_loaded.connect(self.memory_page.set_sources)
@@ -2358,9 +2363,13 @@ class ApplicationController:
             self.data_service.cancel_temporal_commitment
         )
         self.chat_panel.temporal_open_requested.connect(self.show_reminders_settings)
-        self.history_page.refresh_requested.connect(self.data_service.refresh_history)
-        self.history_page.search_requested.connect(self._search_history_titles)
-        self.history_page.search_more_requested.connect(self._load_more_history_titles)
+        self.history_page.refresh_requested.connect(self._refresh_history)
+        self.history_page.search_requested.connect(self._search_history)
+        self.history_page.search_more_requested.connect(partial(self._search_history, append=True))
+        self.history_page.search_edited.connect(self._on_history_search_edited)
+        self.history_page.message_hit_requested.connect(
+            partial(self._open_history_source, from_search=True)
+        )
         self.history_page.conversation_selected.connect(self._request_conversation_switch)
         self.history_page.new_conversation_requested.connect(self._request_new_conversation)
         self.history_page.rename_conversation_requested.connect(
@@ -2397,7 +2406,7 @@ class ApplicationController:
         self.memory_page.conflict_resolution_requested.connect(
             self.data_service.resolve_memory_conflict
         )
-        self.memory_page.source_requested.connect(self.data_service.load_source_context)
+        self.memory_page.source_requested.connect(self._open_history_source)
         self.memory_page.retry_task_requested.connect(self.data_service.retry_failed_job)
         self.memory_page.verify_model_requested.connect(self._verify_local_embedding_model)
         self.memory_page.rebuild_index_requested.connect(self._request_index_rebuild)
@@ -2520,7 +2529,7 @@ class ApplicationController:
         if self._apply_conversation_snapshot(snapshot_object) and change_completed:
             self.chat_panel.set_status("会话已更新。", kind="success")
             if change_kind == "delete":
-                self._refresh_history_search()
+                self._refresh_history_title_search()
 
     def _on_history_loaded(self, conversations: tuple[Conversation, ...], selected_id: str) -> None:
         current_id = self.data_service.current_conversation_id
@@ -2534,47 +2543,99 @@ class ApplicationController:
             if all(row.conversation_id != source.conversation_id for row in conversations):
                 conversations = (*conversations, source)
             self.history_page.set_conversations(conversations, source.conversation_id)
-        self._refresh_history_search()
+        # Message search is explicitly submitted. Routine recent-list refreshes
+        # must leave its loaded pages and selected hit intact.
+        self._refresh_history_title_search()
 
-    def _refresh_history_search(self) -> None:
-        if self.history_page.search_query:
-            self._search_history_titles(self.history_page.search_query)
+    def _refresh_history_title_search(self) -> None:
+        if self.history_page.search_mode == "title" and self.history_page.search_query:
+            self._search_history(self.history_page.search_query)
 
-    def _load_more_history_titles(self, query: str) -> None:
-        if self._history_search_cursor is not None:
-            self._search_history_titles(query, before=self._history_search_cursor)
+    def _refresh_history(self) -> None:
+        self.data_service.refresh_history()
+        if self.history_page.search_mode == "body" and self.history_page.submitted_search_query:
+            self._search_history(self.history_page.submitted_search_query)
 
-    def _search_history_titles(
-        self, query: str, *, before: tuple[datetime, str] | None = None
-    ) -> None:
+    def _on_history_deleted(self, conversation_id: str | None) -> None:
+        self.chat_panel.discard_conversation_drafts(conversation_id)
+        pending = self._pending_search_hit
+        if pending is not None and (conversation_id is None or pending[0] == conversation_id):
+            self._invalidate_source_request()
+        preview = self._history_source_preview
+        if preview and (
+            conversation_id is None or preview.conversation.conversation_id == conversation_id
+        ):
+            self._clear_source_preview()
+        if conversation_id is None:
+            self.history_page.clear_search()
+        else:
+            self._refresh_deleted_message_results()
+
+    def _refresh_deleted_message_results(self) -> None:
+        query = self.history_page.submitted_search_query
+        if self.history_page.search_mode == "body" and query:
+            # Drop excerpts from the deleted conversation immediately, even if
+            # the replacement query later fails.
+            self.history_page.set_message_search_results(query, (), has_more=False)
+            self._search_history(query)
+
+    def _on_history_search_edited(self) -> None:
+        if self._pending_search_hit is not None:
+            self._invalidate_source_request()
+        if self._history_source_preview is not None and self._history_source_preview.from_search:
+            self._clear_source_preview()
+
+    def _search_history(self, query: str, *, append: bool = False) -> None:
+        body = self.history_page.search_mode == "body"
+        cursor = self._history_message_cursor if body else self._history_search_cursor
+        if append and cursor is None:
+            return
         self._history_search_request += 1
         request = self._history_search_request
         revision = self.history_page.search_revision
-        if before is None:
+        if not append:
             self._history_search_cursor = None
+            self._history_message_cursor = None
 
         def current() -> bool:
             return (
-                request == self._history_search_request
+                not self._exiting
+                and request == self._history_search_request
                 and revision == self.history_page.search_revision
             )
 
-        def loaded(rows: tuple[Conversation, ...], has_more: bool) -> None:
+        def titles_loaded(rows: tuple[Conversation, ...], has_more: bool) -> None:
             if current():
                 self._history_search_cursor = (
                     (rows[-1].last_activity_at, rows[-1].conversation_id)
                     if rows and has_more
                     else None
                 )
-                self.history_page.set_search_results(
-                    query, rows, has_more=has_more, append=before is not None
+                self.history_page.set_search_results(query, rows, has_more=has_more, append=append)
+
+        def messages_loaded(rows: tuple[MessageSearchHit, ...], has_more: bool) -> None:
+            if current():
+                self._history_message_cursor = rows[-1].sequence if rows and has_more else None
+                self.history_page.set_message_search_results(
+                    query, rows, has_more=has_more, append=append
                 )
 
         def failed(_category: str) -> None:
             if current():
-                self.history_page.set_search_error(query, append=before is not None)
+                self.history_page.set_search_error(query, append=append)
 
-        self.data_service.search_history_titles(query, loaded, failed, before=before)
+        if body:
+            self.data_service.search_history_messages(
+                query,
+                messages_loaded,
+                failed,
+                before=self._history_message_cursor,
+                is_current=current,
+            )
+        else:
+            self.data_service.search_history_titles(
+                query, titles_loaded, failed, before=self._history_search_cursor
+            )
 
     def _on_older_messages_loaded(self, snapshot_object: object) -> None:
         if not isinstance(snapshot_object, OlderMessagesSnapshot):
@@ -2716,6 +2777,8 @@ class ApplicationController:
             if category == "StorageNotFoundError":
                 self._clear_source_preview()
                 self.history_page.set_status("原消息已不可用。", error=True)
+                if preview.from_search:
+                    self._refresh_deleted_message_results()
             else:
                 preview.loading = False
                 self.history_page.set_source_page_loading(False)
@@ -2725,13 +2788,23 @@ class ApplicationController:
             conversation_id, preview.message_id, preview.before_sequence, loaded, failed
         )
 
+    def _open_history_source(
+        self, conversation_id: str, message_id: str, *, from_search: bool = False
+    ) -> None:
+        self._pending_search_hit = (conversation_id, message_id) if from_search else None
+        self.data_service.load_source_context(conversation_id, message_id)
+
+    def _invalidate_source_request(self) -> None:
+        self._pending_search_hit = None
+        self.data_service.invalidate_source_context()
+
     def _clear_source_preview(self) -> None:
         if self._history_source_preview is not None:
             self._history_source_preview = None
             self.history_page.clear_source_preview()
 
     def _start_conversation_change(self, kind: str, target: str | None = None) -> None:
-        self.data_service.invalidate_source_context()
+        self._invalidate_source_request()
         self._conversation_switch_pending = True
         self._pending_conversation_change_kind = kind
         self._pending_conversation_change_target = target
@@ -3021,9 +3094,12 @@ class ApplicationController:
             return
         conversation = snapshot_object.conversation
         conversation_id = conversation.conversation_id
-        self.history_page.clear_search()
+        from_search = self._pending_search_hit == (conversation_id, message_id)
+        self._pending_search_hit = None
+        if not from_search:
+            self.history_page.clear_search()
         self._history_source_preview = _HistorySourcePreview(
-            conversation, message_id, snapshot_object.next_before_sequence
+            conversation, message_id, snapshot_object.next_before_sequence, from_search=from_search
         )
         self.history_page.set_status("")
         self.settings_window.show_and_activate("history")
@@ -3045,6 +3121,8 @@ class ApplicationController:
         self._last_safe_error_category = "storage_error"
         self.proactive_interactions.persistence_failed(operation, category)
         if operation == "source_context":
+            from_search = self._pending_search_hit is not None
+            self._pending_search_hit = None
             page = {
                 "memory": self.memory_page,
                 "reminders": self.reminders_page,
@@ -3055,6 +3133,8 @@ class ApplicationController:
                 else "未能打开来源消息，可再次点击重试。"
             )
             page.set_status(message, error=True)
+            if from_search and category == "StorageNotFoundError":
+                self._refresh_deleted_message_results()
             return
         if operation == "count_active_reminders":
             self._pending_temporal_history_action = None

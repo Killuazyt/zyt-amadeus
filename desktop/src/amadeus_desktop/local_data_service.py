@@ -62,6 +62,7 @@ from amadeus_desktop.storage_models import (
     MemoryVersionOperation,
     MemoryVersionOrigin,
     MessagePage,
+    MessageSearchHit,
     ProactiveTrigger,
     StorageNotFoundError,
     StoredAttachment,
@@ -1158,6 +1159,46 @@ class LocalDataService(QObject):
         )
         if request_id is None:
             on_failure("DataThreadStopped")
+
+    def search_history_messages(
+        self,
+        query: str,
+        on_success: Callable[[tuple[MessageSearchHit, ...], bool], None],
+        on_failure: Callable[[str], None],
+        *,
+        before: int | None = None,
+        is_current: Callable[[], bool],
+    ) -> None:
+        hits: list[MessageSearchHit] = []
+
+        def failed(category: str) -> None:
+            if is_current():
+                on_failure(category)
+
+        def loaded(batch: tuple[tuple[MessageSearchHit, ...], int | None]) -> None:
+            if not is_current():
+                return
+            rows, next_before = batch
+            hits.extend(rows)
+            if len(hits) > HISTORY_SEARCH_LIMIT or next_before is None:
+                on_success(tuple(hits[:HISTORY_SEARCH_LIMIT]), len(hits) > HISTORY_SEARCH_LIMIT)
+            else:
+                submit_batch(next_before)
+
+        def submit_batch(cursor: int | None) -> None:
+            request_id = self.runtime.submit(
+                lambda stores: stores.conversations.search_message_batch(
+                    query, before_sequence=cursor
+                ),
+                priority=DataPriority.INTERACTIVE,
+                on_success=loaded,
+                on_failure=failed,
+            )
+            if request_id is None:
+                failed("DataThreadStopped")
+
+        if is_current():
+            submit_batch(before)
 
     def switch_conversation(self, conversation_id: str) -> None:
         self._load_conversation(conversation_id)
